@@ -116,7 +116,7 @@ or using `--size`, helps; a proper camera adjustment is planned.
 
 ## Known issues
 
-- Turning the trail off and on again can leave a residue until the
+- Turning the trail off and on again can leave an invisible residue until the
   wallpaper is restarted.
 - The model list is read when the settings window opens: reopen it after
   adding models.
