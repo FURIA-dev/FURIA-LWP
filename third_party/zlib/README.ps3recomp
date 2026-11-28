@@ -1,0 +1,3 @@
+zlib 1.3.1 (https://github.com/madler/zlib, tag v1.3.1), zlib license (LICENSE).
+Inflate sources only, unmodified. Built with Z_PREFIX and Z_SOLO
+(CMakeLists.txt) for runtime/spu/spu_native_zlib.c.

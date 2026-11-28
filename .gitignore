@@ -1,0 +1,19 @@
+# Never published: game-derived captures, extracted or converted models
+/GAME_DERIVED_do_not_share/
+/models/
+
+# Build output, local settings, caches
+/build/
+settings.ini
+__pycache__/
+*.pyc
+
+# Local test models and scratch files in the root
+/*.fbx
+/*.obj
+/*.pmx
+/*.pmd
+/*.vpd
+/*.vmd
+/*.png
+/x
