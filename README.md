@@ -62,7 +62,7 @@ pair at high / extra-high and extra-high effort.
 - [glslang](https://github.com/KhronosGroup/glslang) and
   [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) by The
   Khronos Group.
-- ps3recomp (MIT), used by the offline verification tools only.
+- [ps3recomp](https://github.com/sp00nznet/ps3recomp) by sp00nznet, used by the offline verification tools only.
 - FURIA, the reference.
 
 ## Licence and legal
