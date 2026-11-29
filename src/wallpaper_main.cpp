@@ -1,5 +1,6 @@
 // FURIA-LWP (furia-lwp.exe): the animated desktop background. A window behind the
-// desktop icons (a child of the shell's WorkerW) on the primary monitor,
+// desktop icons (a child of the shell's WorkerW, or from 24H2 of Progman:
+// find_wallpaper_parent) on the primary monitor,
 // drawn by the Player. 60 fps always (the 30 fps item was removed 11-26).
 // The tray menu (since 11-28): the two pause options, the music source,
 // Settings... and Exit. The settings window (settings_window.h, its own
@@ -325,19 +326,204 @@ static void save_settings(const Settings& s)
 
 // ---- the desktop ------------------------------------------------------------
 
-// The WorkerW behind the desktop icons: Progman makes it on message 0x052C.
+// Where the window goes. Progman, sent 0x052C, lays the desktop out one of two
+// ways:
+//   classic (Windows 10, 11 before 24H2): the icons (SHELLDLL_DefView) move
+//     into a top-level WorkerW, and a second top-level WorkerW behind it paints
+//     the wallpaper: ours is a child of that one.
+//   24H2 and later: Progman (WS_EX_NOREDIRECTIONBITMAP) keeps the DefView and a
+//     WorkerW as its own children: ours is a layered child of Progman (alpha
+//     255), placed just below the DefView, the WorkerW below ours. The shell
+//     may reshuffle them; attach_check puts them back (the 250 ms check).
+// Told apart by a DefView among Progman's children. FURY_ATTACH=classic|progman
+// forces one (tests; progman on the classic layout also hides the wallpaper
+// WorkerW, which would cover Progman, and shows it again at exit;
+// FURY_ATTACH_LAYERED=0 leaves the layered style out). --attach-log, or
+// FURY_ATTACH_LOG=<file>: the Windows build, the choice and the windows around
+// ours (classes, styles, rectangles; no titles), into attach.log beside the exe.
+struct Attach {
+    bool progman = false;       // the 24H2 attach
+    bool layered = false;
+    HWND shell = nullptr;       // Progman
+    HWND defview = nullptr;     // Progman's SHELLDLL_DefView (24H2)
+    HWND worker = nullptr;      // Progman's WorkerW (24H2)
+    HWND parent = nullptr;
+    HWND hidden = nullptr;      // FURY_ATTACH=progman on the classic layout: the wallpaper WorkerW, hidden
+    int replaced = 0;           // times attach_check placed the windows again
+};
+static Attach g_attach;
+static FILE* g_attach_log = nullptr;
+
+static void alog(const char* fmt, ...)
+{
+    if (!g_attach_log) return;
+    // Each line: seconds since this process started.
+    static bool line_start = true;
+    if (line_start) {
+        FILETIME c, x, k, u;
+        GetProcessTimes(GetCurrentProcess(), &c, &x, &k, &u);
+        FILETIME n;
+        GetSystemTimeAsFileTime(&n);
+        const ULONGLONG t0 = ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime, t1 = ((ULONGLONG)n.dwHighDateTime << 32) | n.dwLowDateTime;
+        fprintf(g_attach_log, "[%7.3f] ", (t1 - t0) / 1e7);
+    }
+    line_start = fmt[0] && fmt[strlen(fmt) - 1] == '\n';
+    va_list a;
+    va_start(a, fmt);
+    vfprintf(g_attach_log, fmt, a);
+    va_end(a);
+    fflush(g_attach_log);
+}
+
+static void alog_window(HWND h, HWND ours = nullptr)
+{
+    wchar_t w[64] = {};
+    char cls[64] = {};
+    GetClassNameW(h, w, 64);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, cls, sizeof cls, nullptr, nullptr);
+    RECT r{};
+    GetWindowRect(h, &r);
+    alog("%p %s style %08lx ex %08lx %s rect (%ld,%ld)-(%ld,%ld)%s\n", (void*)h, cls, (unsigned long)GetWindowLongPtrW(h, GWL_STYLE),
+         (unsigned long)GetWindowLongPtrW(h, GWL_EXSTYLE), IsWindowVisible(h) ? "visible" : "hidden", r.left, r.top, r.right, r.bottom,
+         h == ours ? " (ours)" : "");
+}
+
+// Progman and its children (top first), the top-level WorkerWs, our window.
+static void attach_dump(const char* when, HWND ours)
+{
+    if (!g_attach_log) return;
+    alog("-- %s\n", when);
+    HWND pm = FindWindowW(L"Progman", nullptr);
+    alog("Progman: ");
+    if (pm) alog_window(pm); else alog("none\n");
+    int i = 0;
+    for (HWND c = pm ? GetWindow(pm, GW_CHILD) : nullptr; c; c = GetWindow(c, GW_HWNDNEXT)) { alog("  child %d: ", i++); alog_window(c, ours); }
+    for (HWND w = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr); w; w = FindWindowExW(nullptr, w, L"WorkerW", nullptr)) {
+        bool below = false;   // below Progman among the top-level windows
+        for (HWND t = GetWindow(w, GW_HWNDPREV); t && !below; t = GetWindow(t, GW_HWNDPREV)) below = t == pm;
+        alog("top-level WorkerW (%s Progman, %s DefView): ", below ? "below" : "above",
+             FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr) ? "holds the" : "no");
+        alog_window(w);
+        int j = 0;
+        for (HWND c = GetWindow(w, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) { alog("  child %d: ", j++); alog_window(c, ours); }
+    }
+    if (!ours) return;
+    if (!IsWindow(ours)) { alog("ours: destroyed\n"); return; }
+    alog("ours: "); alog_window(ours);
+    HWND p = GetParent(ours);
+    alog("  parent: "); if (p) alog_window(p); else alog("none\n");
+    int z = 0;
+    for (HWND t = GetWindow(ours, GW_HWNDPREV); t; t = GetWindow(t, GW_HWNDPREV)) z++;
+    alog("  z-position among its siblings: %d (0 = top)\n", z);
+    if (HWND t = GetWindow(ours, GW_HWNDPREV)) { alog("  above ours: "); alog_window(t); }
+    if (HWND t = GetWindow(ours, GW_HWNDNEXT)) { alog("  below ours: "); alog_window(t); }
+}
+
+// The Windows build (RtlGetVersion: the true one, whatever the manifest), the
+// update build revision and the display version from the registry.
+static void alog_windows_version()
+{
+    RTL_OSVERSIONINFOW v{ sizeof v };
+    typedef LONG(WINAPI * Get)(RTL_OSVERSIONINFOW*);
+    if (Get f = (Get)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) f(&v);
+    DWORD ubr = 0, n = sizeof ubr;
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"UBR", RRF_RT_REG_DWORD, nullptr, &ubr, &n);
+    wchar_t dv[32] = {};
+    n = sizeof dv;
+    RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"DisplayVersion", RRF_RT_REG_SZ, nullptr, dv, &n);
+    char d[32] = {};
+    WideCharToMultiByte(CP_UTF8, 0, dv, -1, d, sizeof d, nullptr, nullptr);
+    alog("Windows %lu.%lu.%lu.%lu (%s)\n", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber, ubr, d);
+}
+
 static HWND find_wallpaper_parent()
 {
     HWND progman = FindWindowW(L"Progman", nullptr);
     DWORD_PTR r;
-    SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &r);
+    const BOOL answered0 = SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &r) != 0;
+    alog("0x052C to Progman: %s\n", answered0 ? "answered" : "timed out");
+    attach_dump("after 0x052C", nullptr);
+    g_attach.shell = progman;
+    g_attach.defview = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+    const char* e = getenv("FURY_ATTACH");
+    const bool classic = e && !strcmp(e, "classic"), forced = e && !strcmp(e, "progman");
+    // A shell just started (Explorer restarted) may not split yet: Progman
+    // keeps the DefView on the classic layout too, and does not answer for
+    // a while (11-29: ~18 s after a restart on this machine). Unless
+    // Progman is the 24H2 one (WS_EX_NOREDIRECTIONBITMAP), 0x052C again
+    // every 250 ms until the DefView leaves it, or Progman has answered 20
+    // times and kept it (24H2 after all), or 60 s. Never on an Explorer
+    // long running (the first 0x052C splits it).
+    if (g_attach.defview && !classic && !forced && !(GetWindowLongPtrW(progman, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP)) {
+        const ULONGLONG t0 = GetTickCount64();
+        int answered = 0, unanswered = 0;
+        while (answered < 20 && GetTickCount64() - t0 < 60000 && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            Sleep(250);
+            if (SendMessageTimeoutW(progman, 0x052C, 0xD, 0x1, SMTO_NORMAL, 1000, &r)) answered++; else unanswered++;
+        }
+        g_attach.defview = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+        alog("Progman without WS_EX_NOREDIRECTIONBITMAP held the DefView: 0x052C again, %d answered, %d timed out, %.1f s: DefView %s\n",
+             answered, unanswered, (GetTickCount64() - t0) / 1000.0, g_attach.defview ? "still in Progman" : "moved out");
+        attach_dump("after 0x052C again", nullptr);
+    }
+    g_attach.worker = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+    g_attach.progman = forced || (!classic && g_attach.defview);
+    const char* l = getenv("FURY_ATTACH_LAYERED");
+    g_attach.layered = g_attach.progman && !(l && !strcmp(l, "0"));
+    // The classic layout's wallpaper WorkerW: the first visible top-level one
+    // without the icons after the one holding them (a hidden 0x0 WorkerW may
+    // sit between, 11-29).
     HWND worker = nullptr;
     EnumWindows([](HWND top, LPARAM out) -> BOOL {
-        if (FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr))
-            *(HWND*)out = FindWindowExW(nullptr, top, L"WorkerW", nullptr);
+        if (FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr)) {
+            HWND w = FindWindowExW(nullptr, top, L"WorkerW", nullptr);
+            while (w && (!IsWindowVisible(w) || FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr)))
+                w = FindWindowExW(nullptr, w, L"WorkerW", nullptr);
+            *(HWND*)out = w;
+        }
         return TRUE;
     }, (LPARAM)&worker);
-    return worker ? worker : progman;
+    alog("FURY_ATTACH %s; Progman %s DefView child; classic wallpaper WorkerW %p: %s attach%s%s\n", e ? e : "(auto)",
+         g_attach.defview ? "has a" : "has no",(void*)worker, g_attach.progman ? "progman (24H2)" : "classic",
+         e && (classic || forced) ? ", forced" : "", g_attach.progman ? (g_attach.layered ? ", layered" : ", NOT layered") : "");
+    if (!g_attach.progman) return g_attach.parent = worker ? worker : progman;
+    if (forced && !g_attach.defview) {   // the test on the classic layout: Progman uncovered
+        // The visible top-level WorkerW without the icons (the wallpaper's;
+        // not `worker`, which may be a hidden one that sits between).
+        for (HWND w = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr); w; w = FindWindowExW(nullptr, w, L"WorkerW", nullptr))
+            if (IsWindowVisible(w) && !FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr)) { g_attach.hidden = w; break; }
+        if (g_attach.hidden) ShowWindow(g_attach.hidden, SW_HIDE);
+        alog("forced on the classic layout: wallpaper WorkerW %p hidden until exit\n", (void*)g_attach.hidden);
+    }
+    return g_attach.parent = progman;
+}
+
+// The 24H2 order: ours just below Progman's DefView, its WorkerW below ours
+// (forced on the classic layout: ours on top of Progman's children).
+static void attach_place(HWND ours)
+{
+    const UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    SetWindowPos(ours, g_attach.defview ? g_attach.defview : HWND_TOP, 0, 0, 0, 0, f);
+    if (g_attach.worker) SetWindowPos(g_attach.worker, ours, 0, 0, 0, 0, f);
+}
+
+// The 250 ms check, the 24H2 attach only: the shell's windows found again (a
+// 0x052C from another program may make them anew), and placed again when
+// the order is not ours. A few FindWindowEx / GetWindow calls.
+static void attach_check(HWND ours)
+{
+    if (!g_attach.progman || !g_attach.defview || !IsWindow(ours)) return;
+    HWND dv = FindWindowExW(g_attach.shell, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (!dv) return;
+    g_attach.defview = dv;
+    g_attach.worker = FindWindowExW(g_attach.shell, nullptr, L"WorkerW", nullptr);
+    if (GetWindow(ours, GW_HWNDPREV) == dv && (!g_attach.worker || GetWindow(ours, GW_HWNDNEXT) == g_attach.worker)) return;
+    attach_place(ours);
+    if (++g_attach.replaced <= 8) {
+        char b[64];
+        snprintf(b, sizeof b, "order changed, placed again (%d)", g_attach.replaced);
+        attach_dump(b, ours);
+    }
 }
 
 static bool is_shell_window(HWND h)
@@ -499,9 +685,82 @@ static bool take_request()
     return got;
 }
 
+// ---- the shell restarting ---------------------------------------------------
+// Explorer ending destroys Progman and the WorkerWs, and our window with them.
+// The render loop notices (the 250 ms check, or a failed acquire / present
+// against the dead window), ends play() and tears Vulkan down; wWinMain then
+// waits, idle, for a new shell (TaskbarCreated, Progman) and starts this exe
+// anew with the same command line (FURY_RELAUNCHED=1 in its environment: the
+// attach log and present trace are appended to), after letting go of the
+// single-instance mutexes. TaskbarCreated with our window alive: the tray icon
+// is added again, nothing more.
+static UINT g_wm_taskbar = 0;           // RegisterWindowMessageW(L"TaskbarCreated")
+static bool g_taskbar = false;          // received (control_proc), taken by shell_check / wait_for_shell
+static bool g_shell_lost = false;       // our window died with the shell: relaunch at exit
+static bool g_relaunched = false;       // this process was started by a relaunch
+static NOTIFYICONDATAW g_nid{ sizeof g_nid };
+
+static bool shell_check(HWND ours)
+{
+    if (!IsWindow(ours)) {
+        g_shell_lost = true;
+        alog("our window is gone (Explorer ended): stopping, waiting for the shell to relaunch\n");
+        live_log("furia-lwp: the desktop window is gone (Explorer ended): stopping, waiting for the shell\n");
+        return true;
+    }
+    if (g_taskbar) {
+        g_taskbar = false;
+        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        alog("TaskbarCreated, our window alive: tray icon added again\n");
+    }
+    return false;
+}
+
+// Idle until a shell is there: Progman, and after a loss also the new
+// Explorer's TaskbarCreated (or 15 s of Progman, a missed broadcast), then
+// 2 s to settle. Messages are handled; false when told to quit.
+static bool wait_for_shell(bool after_loss)
+{
+    const ULONGLONG t0 = GetTickCount64();
+    ULONGLONG since = 0;   // Progman seen since
+    bool told = false;
+    for (;;) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) g_quit = true;
+            TranslateMessage(&m); DispatchMessageW(&m);
+        }
+        if (g_quit) return false;
+        if (g_taskbar) { g_taskbar = false; told = true; }
+        const ULONGLONG now = GetTickCount64();
+        if (!FindWindowW(L"Progman", nullptr)) since = 0;
+        else if (!since) since = now;
+        if (since && (!after_loss || told || now - since >= 15000) && now - since >= 2000) {
+            alog("shell ready after %.1f s (TaskbarCreated %s)\n", (now - t0) / 1000.0, told ? "received" : "not received");
+            return true;
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 500, QS_ALLINPUT);
+    }
+}
+
+static void relaunch()
+{
+    SetEnvironmentVariableW(L"FURY_RELAUNCHED", L"1");
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = GetCommandLineW();
+    STARTUPINFOW si{ sizeof si };
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(exe, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        alog("relaunched: pid %lu\n", pi.dwProcessId);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    } else alog("relaunch FAILED: error %lu\n", GetLastError());
+}
+
 static LRESULT CALLBACK control_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_TEST_EXIT) { g_quit = true; return 0; }
+    if (g_wm_taskbar && msg == g_wm_taskbar) { g_taskbar = true; return 0; }   // the shell (re)started
     if (msg == WM_TRAY && (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_LBUTTONUP)) {
         HMENU m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING | (g_settings.pause_fullscreen ? MF_CHECKED : 0), ID_PAUSE_FULLSCREEN,
@@ -1212,8 +1471,17 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
             if (paused != was) live_log("preview: %s at frame %lld\n", paused ? "minimised, paused" : "restored, drawing", drawn);
         } else if (GetTickCount64() - checked >= 250) {
             checked = GetTickCount64();
-            paused = (g_settings.pause_fullscreen && app_fullscreen()) ||
-                     (g_settings.pause_covered && desktop_covered(k.mon));
+            if (shell_check(k.wnd)) break;
+            attach_check(k.wnd);
+            const bool fs = g_settings.pause_fullscreen && app_fullscreen();
+            const bool cv = !fs && g_settings.pause_covered && desktop_covered(k.mon);
+            if ((fs || cv) != paused) {   // logged on a change only
+                const char* why = fs ? "an app is fullscreen" : cv ? "the desktop is covered" : "the desktop shows";
+                live_log("furia-lwp: %s at frame %lld: %s\n", paused ? "drawing" : "paused", drawn, why);
+                static int changes = 0;
+                if (++changes <= 20) alog("%s at frame %lld: %s\n", paused ? "drawing" : "paused", drawn, why);
+            }
+            paused = fs || cv;
         }
         if (paused) {   // nothing to draw: sleep until a message or the next check
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
@@ -1252,10 +1520,18 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
                 if (!made) { MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT); continue; }
             }
         }
+        if (!s.chain && !g_preview) {   // not remade (below): the window died with the shell, or try again
+            if (shell_check(k.wnd)) break;
+            if (!make_chain(g, s, *player->output())) { MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT); continue; }
+        }
         uint32_t img = 0;
         LARGE_INTEGER acq0; QueryPerformanceCounter(&acq0);
         VkResult r = vkAcquireNextImageKHR(g.device, s.chain, UINT64_MAX, s.acquired, VK_NULL_HANDLE, &img);
         LARGE_INTEGER acq1; QueryPerformanceCounter(&acq1);
+        if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && !g_preview) {
+            alog("acquire result %d at frame %lld\n", (int)r, drawn);
+            if (shell_check(k.wnd)) break;
+        }
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             if (g_preview) live_log("preview: frame %lld: acquire out of date, chain made anew\n", drawn);
             destroy_chain(g, s); make_chain(g, s, *player->output()); continue;
@@ -1376,6 +1652,11 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &s.done;
         pi.swapchainCount = 1; pi.pSwapchains = &s.chain; pi.pImageIndices = &img;
         r = vkQueuePresentKHR(g.queue, &pi);
+        if (g_attach_log && (drawn == 1 || drawn == 300)) {   // the attach log: the first present, and 5 s on
+            alog("frame %lld: swapchain %ux%u, present mode %d, present result %d\n", drawn, s.extent.width, s.extent.height, (int)s.mode,
+                 (int)r);
+            attach_dump(drawn == 1 ? "after the first present" : "after 300 frames", k.wnd);
+        }
         // FURY_PRESENT_TRACE=<file>: one line per presented frame: the time
         // vkQueuePresentKHR returned (s, the counter), the time spent in
         // vkAcquireNextImageKHR and from its return to the present's (ms:
@@ -1387,7 +1668,7 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
             if (!tried) {
                 tried = true;
                 if (const char* e = getenv(g_preview ? "FURY_PREVIEW_PRESENT_TRACE" : "FURY_PRESENT_TRACE")) {
-                    pt = fopen(e, "w");
+                    pt = fopen(e, g_relaunched ? "a" : "w");   // a relaunch appends
                     if (pt) fprintf(pt, "t_present acquire_ms to_present_ms image images mode\n");
                 }
             }
@@ -1398,6 +1679,10 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
                         1e3 * (double)(t.QuadPart - acq1.QuadPart) / (double)freq.QuadPart, img, s.images.size(), (int)s.mode);
                 if (drawn % 60 == 0) fflush(pt);
             }
+        }
+        if (r != VK_SUCCESS && !g_preview) {
+            alog("present result %d at frame %lld\n", (int)r, drawn);
+            if (shell_check(k.wnd)) break;
         }
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) {
             if (g_preview) live_log("preview: frame %lld: present %s, chain made anew\n", drawn, r == VK_SUBOPTIMAL_KHR ? "suboptimal" : "out of date");
@@ -1534,8 +1819,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     int argc0 = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc0);
     int argc = 0;   // --settings taken out
+    bool attach_log = false;
     for (int i = 0; i < argc0; i++) {
         if (i && !wcscmp(argv[i], L"--settings")) g_open_settings = !g_preview;
+        else if (i && !wcscmp(argv[i], L"--attach-log")) attach_log = !g_preview;
         else if (i && i + 1 < argc0 && !wcscmp(argv[i], L"--preview")) i++;   // taken above
         else argv[argc++] = argv[i];
     }
@@ -1631,7 +1918,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     // The control window: tray icon and its menu.
     WNDCLASSW cc{}; cc.lpfnWndProc = control_proc; cc.hInstance = inst; cc.lpszClassName = L"FURIA-LWP.Control";
     RegisterClassW(&cc);
-    control = CreateWindowW(cc.lpszClassName, L"FURIA-LWP", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
+    // A hidden top-level window, not a message-only one: those do not get
+    // the shell's broadcast TaskbarCreated.
+    control = CreateWindowW(cc.lpszClassName, L"FURIA-LWP", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    g_wm_taskbar = RegisterWindowMessageW(L"TaskbarCreated");
+    g_relaunched = getenv("FURY_RELAUNCHED") != nullptr;
     // FURY_SETTINGS_ACTIONS with the wallpaper running: the script on a
     // thread of its own once the first record plays (it opens the window);
     // "exit" ends the program.
@@ -1655,7 +1946,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     nid.hWnd = control; nid.uID = 1; nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY; nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     wcscpy_s(nid.szTip, L"FURIA-LWP");
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    g_nid = nid;   // shell_check adds it again
+    const bool tray_added = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
 
     // The background window, behind the icons, over the primary monitor.
     WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = inst; wc.lpszClassName = L"FURIA-LWP";
@@ -1665,10 +1957,44 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     k.mon = mi.rcMonitor;
     DEVMODEW dm{}; dm.dmSize = sizeof dm;
     k.hz = EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1 ? (int)dm.dmDisplayFrequency : 60;
+    // The attach log (find_wallpaper_parent): FURY_ATTACH_LOG=<file>, or attach.log beside the exe.
+    // Appended to after a relaunch (the process before wrote it).
+    if (const char* p = getenv("FURY_ATTACH_LOG")) { if (*p) g_attach_log = fopen(p, g_relaunched ? "a" : "w"); }
+    else if (attach_log) {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring path = exe;
+        path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"attach.log";
+        g_attach_log = _wfopen(path.c_str(), g_relaunched ? L"a" : L"w");
+    }
+    if (g_relaunched) alog("== relaunched after the shell restarted: pid %lu\n", GetCurrentProcessId());
+    alog_windows_version();
+    // No shell yet (Explorer not running): wait for one, idle, rather than
+    // fail to make the window. Nothing changes when Progman is there.
+    if (!FindWindowW(L"Progman", nullptr)) {
+        alog("no Progman: waiting for the shell\n");
+        if (!wait_for_shell(false)) {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+            if (g_attach_log) { alog("exit while waiting\n"); fclose(g_attach_log); }
+            CoUninitialize();
+            ReleaseMutex(single_old);
+            ReleaseMutex(single);
+            return 0;
+        }
+        g_taskbar = false;
+        if (!tray_added) Shell_NotifyIconW(NIM_ADD, &nid);
+    }
     HWND parent = find_wallpaper_parent();
-    k.wnd = CreateWindowExW(WS_EX_NOACTIVATE, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE,
+    k.wnd = CreateWindowExW(WS_EX_NOACTIVATE | (g_attach.layered ? WS_EX_LAYERED : 0), wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE,
                             k.mon.left - GetSystemMetrics(SM_XVIRTUALSCREEN), k.mon.top - GetSystemMetrics(SM_YVIRTUALSCREEN),
                             k.mon.right - k.mon.left, k.mon.bottom - k.mon.top, parent, nullptr, inst, nullptr);
+    alog("CreateWindowExW: %p (error %lu)\n", (void*)k.wnd, k.wnd ? 0ul : GetLastError());
+    if (g_attach.layered && k.wnd) {
+        const BOOL ok = SetLayeredWindowAttributes(k.wnd, 0, 255, LWA_ALPHA);
+        alog("SetLayeredWindowAttributes: %s (error %lu)\n", ok ? "ok" : "FAILED", ok ? 0ul : GetLastError());
+    }
+    if (g_attach.progman && k.wnd) attach_place(k.wnd);
+    attach_dump("our window made", k.wnd);
     } else {
         k.wnd = open_preview_window(inst);
         k.hz = 60;
@@ -1716,7 +2042,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         // One record at a time; a change of the resolution item ends play()
         // and the other is prepared, in this process. A 1080p record that
         // cannot be prepared is dropped (the item greyed) and 720p plays.
-        while (rc == 0 && !g_quit) {
+        while (rc == 0 && !g_quit && !g_shell_lost) {
             const bool hd = !args && g_settings.res == 1080 && g_has_1080;
             g_res = hd ? 1080 : 720;
             const Data& d = args ? given : hd ? d1080 : d720;
@@ -1736,6 +2062,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     g.destroy();
     if (!g_preview) Shell_NotifyIconW(NIM_DELETE, &nid);
     DestroyWindow(k.wnd);
+    if (g_attach.hidden) ShowWindow(g_attach.hidden, SW_SHOWNA);   // FURY_ATTACH=progman's test
+    // The shell ended under us: wait for the next one, then start anew
+    // (the mutexes let go first, so that the new process may take them).
+    if (g_shell_lost && !g_quit && wait_for_shell(true)) {
+        ReleaseMutex(single_old); CloseHandle(single_old);
+        ReleaseMutex(single); CloseHandle(single);
+        relaunch();
+        if (g_attach_log) { alog("exit for the relaunch\n"); fclose(g_attach_log); }
+        CoUninitialize();
+        return rc;
+    }
+    if (g_attach_log) { alog("exit\n"); fclose(g_attach_log); }
     // Leave the desktop as it was: the shell repaints the wallpaper (not for
     // a preview, which never drew there; the wallpaper may be running).
     if (!g_preview) SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, nullptr, SPIF_SENDCHANGE);

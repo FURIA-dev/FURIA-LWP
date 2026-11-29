@@ -13,11 +13,14 @@ Priorities:
 3. Settings: resolution, music source, a toggle per effect, pause when an
    app is fullscreen or the desktop is covered.
 
-Publishing (11-28, the user): GitHub `FURIA-dev/FURIA-LWP`, public,
-release 1.0 with binaries; `README.md` is the slim landing page, the
-guide is `USER_GUIDE.md`, `LICENSE` 0BSD. User name and machine paths
-scrubbed: `$FURIA_REF` (the FURIA checkout), `$FURIA_WORK` (evidence and
-dump folders, not in the repo). Next after it: an Android live wallpaper.
+**Published 11-28:** https://github.com/FURIA-dev/FURIA-LWP (public),
+release `1.0` (`FURIA-LWP-1.0.zip`, 1.95 MB: the two exes, `data/`, the
+scripts, README, guide, licences). This folder is its checkout
+(`core.autocrlf` off, `* -text`; commits as FURIA-dev, the GitHub
+no-reply address). Commit and push only when the user asks. `README.md`
+is the slim landing page, `docs/USER_GUIDE.md` the guide, `LICENSE` 0BSD.
+Tracked files hold no user name or machine path: `$FURIA_REF` (the FURIA
+checkout), `$FURIA_WORK` (evidence and dump folders, not in the repo).
 
 Run tools from this folder's root. `tools/build.sh` builds everything
 (MinGW-w64 g++ 14, CMake, Ninja). Rules, checks, roles and shell traps:
@@ -137,15 +140,15 @@ verified. Last synced 2026-11-26. Start from:
   `build/extract_game_models.exe` (same output, no Python): data00 →
   `models/Fury/`, data02 / data03 → `models/HD/` (converted), or the game
   folder. `convert_model.py` + `.bat`, `convert_mmd.py` (a model →
-  `models/User/`; Python + numpy). `USER_GUIDE.md`, `LICENSE`.
+  `models/User/`; Python + numpy). `README.md` (landing page), `LICENSE`.
   `models/` is game data or the user's; the `.fbx`, `.pmx`, `.vpd` and the
   pose picture in the root are the user's test files: none of it public.
 - **`data/`** (publishable, 30 MB, built by `make_data.py`): `720.rec`,
   `1080.rec` (the played records, draw 1 stripped), their `.spv`,
   `fury_menu_eq.bin`, `fury.env`. `build/settings.ini`: the user's.
-- **`docs/`**: `background_logic.md` (the CPU side), `renderer.md`,
-  `points2_format.md`, `shaders_and_extraction.md`, `PARITY_TODO.md`
-  (closed).
+- **`docs/`**: this file, `USER_GUIDE.md` (public), `background_logic.md`
+  (the CPU side), `renderer.md`, `points2_format.md`,
+  `shaders_and_extraction.md`, `PARITY_TODO.md` (closed).
 - **`GAME_DERIVED_do_not_share/`** (never public):
   - `capture/pin/`, `capture/pin1080/`, `capture/fx/`: RPCS3 captures and
     streams; `capture/eq/`: band recordings (`run2`, `run3` RPCS3; `port1`,
@@ -215,18 +218,28 @@ verified. Last synced 2026-11-26. Start from:
      (`background_logic.md` "The analyser"); `[music] pc_response`
      (default 2, not the game's). The user: flicker right; the curve not
      yet judged.
-   - The user has confirmed: colours and shapes, the 1080p switch, the
-     720p glitch toggle, that models work. Never tried by a hand: most of
-     the settings window (scripted clicks only), the ChooseColor dialog,
-     real 100% / 150% scaling, drops onto the extractor exe.
-   - Cost (11-28, 19 ships): 720p 420 MB private / 255 MB VRAM, 1080p 436 /
-     261; CPU < 1%; frame 1.4 ms submit to fence (glitch on; 0.9 off; GTX
+   - The user has tested the settings window by hand (11-28: "I tested
+     everything"), pause and resume, and the release's look. Not seen:
+     a brand-new user's defaults (the clean-folder test migrated the old
+     `%APPDATA%` ini), a real mouse drop onto the extractor exe.
+   - Cost (11-28, 19 ships): 720p 377 MB private / 190 MB VRAM, 1080p 406 /
+     212, working set ~212 (Next 8); CPU 1.0-1.9% of one core; frame 1.4 ms submit to fence (glitch on; 0.9 off; GTX
      1660 Ti). Next 8.
    - The motion-blur history is never drawn (Photo Mode's). The 1080p "2x2
      filter" is the final draw's half-texel shift, part of the recorded
      draw.
-   - Running: the build of 11-28 after the memory pass, the user's ini
-     (1080p, Fury + HD).
+   - Running: `1.0.1-beta1` (pre-release, 11-29), the user's ini (1080p,
+     Fury + HD). A user on Windows 11 build 26300 saw no backdrop with 1.0
+     (tray, settings and preview fine): the 24H2 desktop layout. The beta
+     adds that attach, the visible-`WorkerW` rule, the relaunch after an
+     Explorer restart and `--attach-log` (`renderer.md` "Desktop attach").
+     **The 24H2 path has run only forced on Windows 10: wait for the
+     reporter's `attach.log`.** Untested too: a cold start without
+     Explorer; Explorer dying during our first second.
+     Windows 10+ only as built (imports `GetDpiForWindow` and three
+     more; 7 / 8 would need run-time lookups, 7 also another desktop
+     attach). Under Wine there is no shell desktop to attach to; the
+     preview window might run. Neither tried.
 4. **CPU logic** (`docs/background_logic.md`), each against captures or
    recordings:
    - paths, cameras (guards included) and particle constants of modes 2,
@@ -251,7 +264,10 @@ verified. Last synced 2026-11-26. Start from:
 5. **Open with the user: "a bit too fast / too frequent"**, since before
    the glow attack. No rate differs. Candidates, none proven: the glitch
    (was off, now on), no MSAA at 1080p (the port's launcher: 8), level.
-   The user has not looked at `side_by_side.mp4` (D:).
+   The user has not looked at `side_by_side.mp4` (D:). 11-28, the user:
+   the game "morphs very frequently, you barely get to look at the
+   ship": true of the game (77% of the time in cloud-changing shots),
+   answered by the morph-wait slider (State 7).
 6. **Converter** (`convert_model.py`, `convert_mmd.py`, root;
    `points2_format.md`): binary FBX, OBJ, and MMD `.pmx` with a `.vpd`
    pose (the user's model in six poses, by eye) → `models/User/`. The ship files are a top-down grid
@@ -262,7 +278,9 @@ verified. Last synced 2026-11-26. Start from:
 7. **Models** (11-28, `points2_format.md` "Models in the wallpaper"): any
    set of `.points2` under `models/` (default `Fury`, each model equally
    likely; one alone works), a three-state checkbox tree, a Preview button
-   (`--preview`, own window), a minimum-stay slider (`hold_seconds`).
+   (`--preview`, own window), two sliders, both "game" at the left: a
+   minimum stay per model (`hold_seconds`) and a minimum wait between
+   morph shots (`morph_wait_seconds`).
    WipEout HD's 13 ships converted by the extractor to `models/HD/` (off
    by default). No models: a black desktop and the settings window with a
    hint; play after Apply. Pinned checks unchanged (tools keep 12-of-19).
@@ -275,53 +293,48 @@ Re-read the reference's current state for an area before building on our
 notes; tell the user about any disagreement first (CLAUDE.md). The user:
 stop after each major addition.
 
-1. **Before publishing** (the user wants it out 11-28):
-   - **Captured images in `data/*.rec`: blanked** (11-28, `make_data.py`;
-     `$FURIA_WORK\furia_blank_1128\`). They were the menu's two font atlases,
-     the button-glyph atlas and small interface pieces (draws 1047–1072,
-     never played) and the bloom history's first frame (a ship). Every
-     texture upload but the particle sprite (a soft dot in one channel, 32×32 with 5 mips, 5 KB:
-     kept as is, the user's decision 11-28) is zeroed,
-     same size; the target seeds were black already. Frame hashes old
-     against new data, `--start-fx`, models Fury: identical, 600 of 600 at
-     720p, every 5th of 600 at 1080p. Still in there by the user's word
-     (derived, fine): the programs' HLSL, constants, the sprite. Possible
-     later: cut the record after the last played draw (1.6 MB of zeros,
-     the menu's pipelines and draws).
-   - Done 11-28: the status line after the first Apply from no models
-     ("Models loaded: N models, playing."); a second slider, "Wait
-     between morphs at least" (`points2_format.md` "Morph wait"), the
-     user's real meaning of the hold request (the hold slider stays).
-   - Checks current on the final memory build (hashes, 12 mode checks,
-     `fx_check` 94 PASS); the user tested the settings window by hand.
-   - The repo: `USER_GUIDE.md` → `README.md`, this file → `docs/`;
-     ignore `models/`, `GAME_DERIVED_do_not_share/`, `build/`,
-     `settings.ini`, the user's test files. Binaries ship (the user): a
-     release zip with `furia-lwp.exe`, `data/`, `extract_game_models.exe`
-     + `.bat` + `.py`, the converter + `.bat`, README, LICENSE, the
-     third-party licence texts; then tested from a clean folder. Credits:
-     zlib, glslang, Vulkan-Headers, ps3recomp (MIT), FURIA; the published
-     files credit and name no other project (the user;
-     reworded 11-28 here, in `CLAUDE.md` and
-     `docs/background_logic.md`). Known issues to list publicly: the
-     leftovers under 2.
-   - `.claude/agents/engineer.md` still says "the Fury background".
-2. **After publishing, the user's list:** the frame-by-frame port
-   comparison (5); a real memory pass (8); an icon (none of the game's);
-   an RGB mode beside the colours (the hue cycling over time, or a
-   particle-program variant colouring by position / normal / the random
-   bytes; the 11-26 corrupt program could be a variant, not the plan); a
-   "point shape" option (6); `.pmd`, `.vmd` at a frame, the converter exe
-   (4); the camera adjustment (3).
+1. **After the release** (small, in this order unless the user says):
+   - Release zips: `tools/stage_release.py <root> <out> <version>
+     [notes.txt]`.
+   - The user's `User/` and `models.zip` in the root are theirs (ignored).
+   - GitHub shows no licence type (our `LICENSE` adds a paragraph to
+     0BSD): leave, or split the note into its own file.
+   - Clean-up: `$FURIA_WORK\furia_*_1128\`, the pre-optimisation backup,
+     the scratchpad's image dumps of the records.
+   - Reproducible builds (proposal): `-Wl,--no-insert-timestamp` and
+     `SOURCE_DATE_EPOCH`; a clean clone already builds byte-identical but
+     for the PE timestamp and checksum. Prerequisites: Git Bash, MinGW-w64
+     g++ 14 (with `windres`), CMake, Ninja, Python 3 (glslang's
+     configure; `ENABLE_GLSLANG_BINARIES=OFF` would drop it); no Vulkan
+     SDK.
+   - `data/*.rec` hold no game image but the particle sprite (a soft dot
+     in one channel, 32x32 with 5 mips; kept, the user 11-28); every other
+     texture upload is zeroed by `make_data.py` (the menu's fonts, glyphs
+     and pieces of draws 1047-1072, the bloom history's first frame).
+     Possible: cut the record after the last played draw (1.6 MB of
+     zeros). A formula for the sprite only if it fits exactly.
+2. **The user's list:** next, an **Android live wallpaper** (announced in
+   the README). Then: the frame-by-frame port comparison (5); more memory
+   (8); an icon (none of the game's); an RGB mode beside the colours (the
+   hue cycling over time, or a particle-program variant colouring by
+   position / normal / the random bytes; the 11-26 corrupt program could
+   be a variant, not the plan); a "point shape" option (6); `.pmd`, `.vmd`
+   at a frame, the converter exe (4); the camera adjustment (3).
    Open with the user: whether the scanline and wave-decay tints follow
-   the hue (proposal: no); the preview forcing static → morph → dynamic in
-   turn (`force_kind`, a few lines); an explicit checkbox for the hold
-   slider (proposal: no, "game" is off); the `pc_response` verdict (1.5 if
-   2 is too tame); "too fast / too frequent" (State 5).
-   Low priority (the user, 11-28): a refresh button for the model tree
-   (it is scanned only when the window opens).
-   Leftovers: trail off and on leaves an invisible residue until a
-   restart; the model tree shows ~10 rows at 100%.
+   the hue (proposal: no); the preview forcing static -> morph -> dynamic
+   in turn (`force_kind`, a few lines); the `pc_response` verdict (1.5 if
+   2 is too tame); whether long morph waits look dull (only the 8 static
+   shots play meanwhile: runs of 9 at 1 min, 74 at 10 min; the
+   alternative is stretching the formed part of a shot, a deeper change).
+   Low priority (the user): a refresh button for the model tree (scanned
+   only when the window opens).
+   Known issues (public, `USER_GUIDE.md`): trail off and on leaves a
+   residue until a restart; the window is tall (+51 px for the second
+   slider at 96 DPI; beyond a 1080p screen at 200%); an install path
+   outside the code page fails; the tree needs a reopen.
+   Pacing (`FURY_PRESENT_TRACE`): 60.00 fps over 6.5 min in the user's
+   session, but 90 frames over 25 ms (remote desktop, RivaTuner hooked
+   in); 0-3 a minute in the engineer's runs. Not isolated.
 3. **Custom models in the wallpaper** (the user):
    - loading and the tree: done (State 7). Left there: the window's
      width at 200%; data paths still ANSI (an install path outside the
@@ -402,7 +415,9 @@ stop after each major addition.
    depth attachment at all −7.5 / −8.4; COM in MTA −52 private where RTSS is installed
    (WASAPI, the settings window under MTA unchecked); aliasing the
    single-use snapshots −10…17; `dyn_` c[512] −7; NVIDIA "prefer native"
-   present maybe −90 (the user's driver setting, untested).
+   present maybe −90 (the user's driver setting, untested). One quick
+   reading after RivaTuner was closed: 385 MB private against 441 (the
+   user's set), as its 52 MB predicts.
    Also: the 501 strip passes (a merged draw
    needs the viewport baked in and its own proof); the glitch is half the
    frame time.

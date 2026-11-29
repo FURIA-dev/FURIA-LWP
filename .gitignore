@@ -17,3 +17,7 @@ __pycache__/
 /*.vmd
 /*.png
 /x
+
+# The user's local archives and scratch folders
+/User/
+/*.zip

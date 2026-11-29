@@ -538,9 +538,47 @@ Fixed on the way:
   background's last draw (25; the menu's draws are not played) is blitted
   to the window: NEAREST when the sizes are equal (1080p on a 1080p
   monitor), LINEAR otherwise.
-- **Data:** found from the exe's folder or the one above it; needs the
-  record, `extracted/fury.envsettings`, `extracted/points2/`, and for the
-  menu theme `eq/fury_menu_eq.bin`.
+- **Desktop attach (`find_wallpaper_parent`, 11-29):** after 0x052C,
+  Progman with a direct `SHELLDLL_DefView` child is the 24H2+ layout: ours
+  is a layered child of Progman (`LWA_ALPHA` 255) placed below the
+  DefView, Progman's own `WorkerW` below ours, re-asserted at the 250 ms
+  check. A freshly started Explorer also keeps the DefView in Progman and
+  ignores 0x052C for a while (~18 s here): unless Progman has
+  `WS_EX_NOREDIRECTIONBITMAP`, 0x052C is resent every 250 ms until the
+  DefView moves out, or 20 answered sends, or 60 s. Otherwise classic: a
+  child of the first visible top-level `WorkerW` without a DefView after
+  the one holding it (a hidden 0x0 one can sit between). Layered children
+  need the manifest's Windows 8+ `supportedOS` (without it CreateWindowEx
+  fails, error 126). `FURY_ATTACH=classic|progman` forces one (`progman`
+  on the classic layout hides the wallpaper `WorkerW` until exit, test
+  only); `FURY_ATTACH_LAYERED=0` drops the style. `--attach-log`
+  (`attach.log` beside the exe) or `FURY_ATTACH_LOG=<file>`: build,
+  choice, the shell's window tree, ours, first present, pause changes,
+  relaunches; lines stamped with seconds since start.
+- **Explorer restart:** ours dies with the shell. The 250 ms check (or a
+  failed acquire / present) finds it gone and stops drawing. Vulkan is
+  torn down, and the process waits, idle, for `TaskbarCreated` and
+  Progman, plus 2 s. It then starts the exe again with the same command
+  line (`FURY_RELAUNCHED=1`, attach log and present trace appended),
+  having released the single-instance mutexes, and exits. `TaskbarCreated`
+  with ours alive only re-adds the tray icon. The control window is a
+  hidden top-level window for this (message-only windows miss the
+  broadcast). With no Progman at start, the exe waits for one. Back
+  ~23.5 s after Explorer starts here, almost all of it the new shell not
+  answering. Unsaved edits in an open settings window are lost.
+- **Data:** `data/` beside the exe or one up (`720.rec`, `1080.rec`,
+  their `.spv`, `fury.env`, `fury_menu_eq.bin`), else the developer's
+  `GAME_DERIVED_do_not_share`; models from `models/`.
+- **Objects (11-28, live path only; replay unchanged):** an object no
+  played draw binds or copies is not made (target 0x1, the menu's
+  textures). A depth target drawn only antialiased at one grid, and never
+  sampled or copied, is made as its twin alone and cleared there (no
+  grid, no DUNRES); one no drawn draw tests stencil on is D32. Draw 1's
+  depth is both: it tests LEQUAL against the clear and never writes (no
+  attachment at all would save another 7.5 / 8.4 MB; not done). The
+  swapchain asks for 2 images (MAILBOX; acquire never blocks, pacing by
+  our timer). `FURY_MEM_LOG=<file>`, `FURY_PRESENT_TRACE=<file>`.
+  Figures: STATUS "Next" 8.
 - **Record played:** 720p `fx/modes_fx_start`, else `fx/modes_fx`, else
   `static_fx`, else `pin/static` (static paths only); 1080p
   `fx/modes_fx1080_start`, else `fx/modes_fx1080`, else

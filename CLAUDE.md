@@ -56,8 +56,10 @@ Parity with the reference: `docs/PARITY_TODO.md` (closed 2026-11-26).
   that costs per frame.
 - Keep `engine/ps3recomp` an unmodified copy of the reference's files (MIT);
   adaptations go in `tools/recorder/` (`mingw_compat.h`, `capture.h`).
-- Commit, publish or download only when asked. This folder is not a git
-  repository.
+- Commit, push, publish or download only when asked. This folder is the
+  checkout of the public `FURIA-dev/FURIA-LWP`: tracked files hold no user
+  name, email or machine path (`$FURIA_REF`, `$FURIA_WORK`), and nothing
+  from `models/` or `GAME_DERIVED_do_not_share/`; sweep before a commit.
 - Docs: write for a smart reader; no over-explaining.
 
 ## Build and run

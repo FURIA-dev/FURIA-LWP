@@ -634,6 +634,13 @@ plain segments too).
   duration ≤ 1e-4 are skipped, and so are shots in the last-N history
   (obj+0xD0..0xEC). It gives up after 64 tries.
 - Type codes kept as they are: 0, 2, 5, 9, 10, 11; anything else becomes 2.
+- Over time (11-28, our logic, 2 h x 2 seeds): every morph and dynamic
+  path needs a new cloud (modes 9 9 9 9 10 10 11 11; 5 5 5 9), only the 8
+  static paths (6-10 s) do not; 77% of the time is spent in those shots,
+  4.8-5.2 s between them on average (0-40). Static-only: once the
+  8-entry history holds all 8 the 64 tries fail and a path can follow
+  itself. The wallpaper's two sliders (hold, morph wait) hook in here:
+  `points2_format.md`.
 - obj+0x244 / +0x248 are the current and next ship (`rand·12/2^30`, never
   equal). The ship changes on a shot change (`func_000A2F24` start).
 - **Independent effect timer** (obj+0x16E0/0x16E4/0x16E8, 0xA38C8): an entry
