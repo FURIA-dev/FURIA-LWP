@@ -124,6 +124,13 @@ or using `--size`, helps; a proper camera adjustment is planned.
   1080p screen.
 - Installed in a folder whose name has characters outside the system code
   page, the data fails to load.
+- After Explorer restarts, the wallpaper comes back by itself, but it can
+  take about half a minute.
+
+If the backdrop does not appear at all, start `furia-lwp.exe --attach-log`,
+wait a minute, exit, and attach the `attach.log` written beside the exe to
+an issue. It holds the Windows build and the desktop's window classes,
+styles and sizes: no window titles, no user name, no paths.
 
 ## Building
 

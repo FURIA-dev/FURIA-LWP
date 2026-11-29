@@ -14,8 +14,8 @@ Priorities:
    app is fullscreen or the desktop is covered.
 
 **Published 11-28:** https://github.com/FURIA-dev/FURIA-LWP (public),
-release `1.0` (`FURIA-LWP-1.0.zip`, 1.95 MB: the two exes, `data/`, the
-scripts, README, guide, licences). This folder is its checkout
+release `1.0`, then `1.0.1` (11-29; `FURIA-LWP-1.0.1.zip`, 1.96 MB: the
+two exes, `data/`, the scripts, README, guide, licences). This folder is its checkout
 (`core.autocrlf` off, `* -text`; commits as FURIA-dev, the GitHub
 no-reply address). Commit and push only when the user asks. `README.md`
 is the slim landing page, `docs/USER_GUIDE.md` the guide, `LICENSE` 0BSD.
@@ -228,13 +228,14 @@ verified. Last synced 2026-11-26. Start from:
    - The motion-blur history is never drawn (Photo Mode's). The 1080p "2x2
      filter" is the final draw's half-texel shift, part of the recorded
      draw.
-   - Running: `1.0.1-beta1` (pre-release, 11-29), the user's ini (1080p,
-     Fury + HD). A user on Windows 11 build 26300 saw no backdrop with 1.0
-     (tray, settings and preview fine): the 24H2 desktop layout. The beta
-     adds that attach, the visible-`WorkerW` rule, the relaunch after an
-     Explorer restart and `--attach-log` (`renderer.md` "Desktop attach").
-     **The 24H2 path has run only forced on Windows 10: wait for the
-     reporter's `attach.log`.** Untested too: a cold start without
+   - Running: `1.0.1` (11-29; the exe of `1.0.1-beta1`), the user's ini
+     (1080p, Fury + HD). A user on Windows 11 build 26300 saw no backdrop
+     with 1.0 (tray, settings and preview fine): the 24H2 desktop layout.
+     1.0.1 adds that attach, the visible-`WorkerW` rule, the relaunch
+     after an Explorer restart and `--attach-log` (`renderer.md` "Desktop
+     attach"). The reporter: the beta works there (their word; no
+     `attach.log` seen, so whether Progman carries the exstyle, and the
+     relaunch on 24H2, are unknown). Untested: a cold start without
      Explorer; Explorer dying during our first second.
      Windows 10+ only as built (imports `GetDpiForWindow` and three
      more; 7 / 8 would need run-time lookups, 7 also another desktop
