@@ -27,6 +27,10 @@ Everything else (what each option does, the HD ships, the converter's
 switches and pitfalls, known issues) is in the
 **[user guide](docs/USER_GUIDE.md)**.
 
+## Settings menu as of v1.0.1
+
+<img width="80%" height="80%" alt="furia-lwp-settings-v101" src="https://github.com/user-attachments/assets/3e0b6389-e937-43e5-9a3e-5eaf5ea4f129" />
+
 ## Coming
 
 - An Android live wallpaper version, next.
