@@ -29,7 +29,7 @@ switches and pitfalls, known issues) is in the
 
 ## Settings menu as of v1.0.1
 
-<img width="80%" height="80%" alt="furia-lwp-settings-v101" src="https://github.com/user-attachments/assets/3e0b6389-e937-43e5-9a3e-5eaf5ea4f129" />
+<img width="100%" height="100%" alt="furia-lwp-settings-v101" src="https://github.com/user-attachments/assets/3e0b6389-e937-43e5-9a3e-5eaf5ea4f129" />
 
 ## Coming
 
