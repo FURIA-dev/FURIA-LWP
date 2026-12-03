@@ -8,7 +8,9 @@ Windows 10 or 11, a Vulkan-capable GPU. Not the game, not a port of it, not
 an emulator, and no game files are included.
 
 > **Work in progress.** It matches the game, but it is not fully optimised
-> yet: expect roughly 400 MB of RAM and 200 MB of VRAM.
+> yet: expect roughly 400 MB of RAM and 200 MB of VRAM. As of 1.0.5 more
+> of that work is done: GPU use is clearly lower and it starts faster,
+> with the picture unchanged.
 
 ## Quick start
 
@@ -21,7 +23,7 @@ an emulator, and no game files are included.
      them, so they have probably never been seen like this before.
 3. Start `furia-lwp.exe`. It sits in the tray: right-click it for Settings.
 4. Your own models work too, with or without the game: drop an `.fbx`,
-   `.obj` or `.pmx` onto `convert_model.bat` (Python 3 + numpy).
+   `.obj`, `.stl` or `.pmx` onto `convert_model.bat` (Python 3 + numpy).
 
 Everything else (what each option does, the HD ships, the converter's
 switches and pitfalls, known issues) is in the

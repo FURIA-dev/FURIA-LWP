@@ -4,11 +4,13 @@ WipEout HD Fury's menu backdrop as an animated Windows desktop background:
 the particle ships, camera shots, morphs, glitches and music reaction of
 `BackgroundAnimFury`, drawn natively with Vulkan to match the game 1:1.
 
-Windows 10 or 11, a Vulkan-capable GPU.
+Windows 10 or 11, a Vulkan-capable GPU. Also an Android live wallpaper
+([below](#android)).
 
 > **Work in progress.** It matches the game, but it is not fully optimised
-> yet: expect roughly 400 MB of RAM and 200 MB of VRAM, and more GPU use
-> than a finished version will need.
+> yet: expect roughly 400 MB of RAM and 200 MB of VRAM. As of 1.0.5 more
+> of that work is done: GPU use is clearly lower and it starts faster,
+> with the picture unchanged.
 
 ## What this is not
 
@@ -90,7 +92,7 @@ Drop a model onto **`convert_model.bat`**. The result goes to
 
 - Needs Python 3 and numpy (`pip install numpy`). A standalone `.exe` will
   come later.
-- Formats: binary `.fbx`, `.obj`, and MikuMikuDance `.pmx`, optionally
+- Formats: binary `.fbx`, `.obj`, `.stl`, and MikuMikuDance `.pmx`, optionally
   posed with a `.vpd` (`--pose file.vpd`; bones and IK, no physics or
   morphs). Coming later: `.pmd` models, and `.vmd` motions posed at a
   chosen frame.
@@ -105,6 +107,47 @@ flat ship. An upright figure is scaled to the ship's height, so it ends up
 small and some shots miss it entirely. Laying the model along its length,
 or using `--size`, helps; a proper camera adjustment is planned.
 
+## Android
+
+The same backdrop as a standard live wallpaper. Android 7.0 or newer, a
+64-bit Arm phone, a GPU driver with **Vulkan 1.3** (a fairly recent phone;
+the Android version alone does not guarantee it). Tested on a Nubia Z50S
+Pro and a Samsung Galaxy Z Fold6.
+
+1. Install the APK and open **FURIA-LWP**.
+2. Pick the folder that will hold your model sub-folders. An empty one
+   gets an `Examples` folder with three test models. Folders the system
+   picker refuses (the storage root, `Download` itself) need a sub-folder.
+3. Models are made on a PC for now: copy `models/Fury`, `models/HD` and
+   your converted ones into that folder, then tick them under Models.
+4. Tap **Set as wallpaper**. Changes apply at once.
+
+The options are the Windows ones (above). Those that differ:
+
+| Option | What it does |
+|---|---|
+| Model folder | Shows and changes the folder. The app keeps its own copy of the models and updates it when the settings open. |
+| Audio playing on this phone | The backdrop reacts to whatever the phone plays instead of the menu theme. Needs the "Record audio" permission (below). |
+| Phone audio response | As "PC audio response" on Windows. |
+| Pause in battery saver | Holds the picture while battery saver is on. |
+| Free memory when the screen is off for | After that time, or in deep sleep, everything is released (about 50 MB left). It comes back in a fraction of a second with the opening effect. |
+| Show app icon | Hiding works on Android 9 and older only: newer versions show an icon for any app that declares a permission. |
+
+It draws nothing while hidden, and runs at 60 fps on faster screens too.
+Expect about 450 MB of RAM while it is shown.
+
+**"Record audio".** Asked only when you choose *Audio playing on this
+phone*. Android has no narrower permission for reading its own audio
+output and may call it "Microphone". The wallpaper reads short level and
+frequency snapshots of the output, only while it is visible and something
+plays; it does not use the microphone, and nothing is recorded, stored or
+sent (the app has no internet access). Choose *While using the app*:
+*Only this time* stops working after the second time, and the permission
+then has to be set in the system settings.
+
+Not yet: framing for tall and square screens (it shows the middle of the
+16:9 picture), the model preview, phones without Vulkan 1.3.
+
 ## Upcoming
 
 - RGB mode: colours that cycle over time, or vary across the model.
@@ -112,7 +155,7 @@ or using `--size`, helps; a proper camera adjustment is planned.
 - `.pmd` and `.vmd` support, and a standalone converter `.exe`.
 - An icon, a point-shape option, anti-aliasing levels at 1080p.
 - Lower memory and GPU use.
-- An Android live wallpaper version.
+- On Android: framing for tall and square screens, older phones.
 
 ## Known issues
 
@@ -147,6 +190,9 @@ No Vulkan SDK is needed.
 - ps3recomp (MIT), used by the offline verification tools only.
 - FURIA, the WipEout HD Fury PC recompilation project, the reference this
   was checked against.
+- The Android version's example models: Spot by Keenan Crane (CC0),
+  3DBenchy by Creative Tools (public domain), Suzanne by Willem-Paul van
+  Overbruggen, from Blender (GPL v3 or later).
 
 ## Licence and legal
 
