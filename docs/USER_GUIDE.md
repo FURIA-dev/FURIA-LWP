@@ -146,7 +146,9 @@ sent (the app has no internet access). Choose *While using the app*:
 then has to be set in the system settings.
 
 Not yet: framing for tall and square screens (it shows the middle of the
-16:9 picture), the model preview, phones without Vulkan 1.3.
+16:9 picture), the model preview, phones without Vulkan 1.3. Support for
+older Vulkan versions will be attempted later; if it happens it will most
+likely stay Android-only.
 
 ## Upcoming
 
@@ -155,7 +157,8 @@ Not yet: framing for tall and square screens (it shows the middle of the
 - `.pmd` and `.vmd` support, and a standalone converter `.exe`.
 - An icon, a point-shape option, anti-aliasing levels at 1080p.
 - Lower memory and GPU use.
-- On Android: framing for tall and square screens, older phones.
+- On Android: framing for tall and square screens; an attempt at Vulkan
+  versions older than 1.3 (most likely Android-only if it happens).
 
 ## Known issues
 
@@ -180,6 +183,23 @@ styles and sizes: no window titles, no user name, no paths.
 Git Bash, MinGW-w64 (g++ 14), CMake, Ninja, Python 3: `bash tools/build.sh`.
 No Vulkan SDK is needed.
 
+**Android** (also from Git Bash on Windows, after `tools/build.sh`; no
+Gradle, no Android Studio):
+
+```bash
+ANDROID_HOME=<sdk> ANDROID_NDK_ROOT=<ndk> JDK_BIN=<jdk>/bin bash android/build-apk.sh
+```
+
+- An Android SDK with `platforms;android-36` and a build-tools version,
+  an NDK (its own clang is used), a JDK.
+- The example models it packs are in [`examples/`](../examples/README.md).
+- This layout was tested with a stand-in assembled from our own
+  toolchain, not yet with a stock NDK: an issue is welcome if it fails.
+
+The result is `build/android/furia-lwp.apk`, signed with the debug key.
+[`android/README.md`](../android/README.md) has the details, the overrides
+and release signing.
+
 ## Credits
 
 - [zlib](https://zlib.net) by Jean-loup Gailly and Mark Adler (zlib
@@ -192,7 +212,7 @@ No Vulkan SDK is needed.
   was checked against.
 - The Android version's example models: Spot by Keenan Crane (CC0),
   3DBenchy by Creative Tools (public domain), Suzanne by Willem-Paul van
-  Overbruggen, from Blender (GPL v3 or later).
+  Overbruggen, from Blender (GPL v2 or later).
 
 ## Licence and legal
 

@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
 # FURIA-LWP for Android in one command, from Git Bash at the repository's root:
 #
+#   ANDROID_HOME=<sdk> ANDROID_NDK_ROOT=<ndk> JDK_BIN=<jdk>/bin bash android/build-apk.sh
 #   FURIA_REF=<FURIA checkout> FURIA_ANDROID=<furia-android checkout> bash android/build-apk.sh
 #
-# Output in build/android/: furia-lwp.apk (signed with furia-android's debug key),
-# cmake/libfurialwp.so (unstripped, for llvm-symbolizer), gen/ (the present pass's
-# SPIR-V), classes/, dex/. Nothing is written under either checkout.
+# Output in build/android/: furia-lwp.apk (debug-signed), cmake/libfurialwp.so
+# (unstripped, for llvm-symbolizer), gen/ (the present pass's SPIR-V), classes/, dex/.
+# Nothing is written outside build/.
 #
-# Tools, used in place: $FURIA_REF/toolchain/llvm (clang, lld); from
-# $FURIA_ANDROID/toolchain/android: ndk/ (sysroot, clang runtime), sdk/build-tools/37.0.0
-# (aapt2, zipalign, apksigner, d8), sdk/platforms/android-36/android.jar,
-# debug.keystore. javac and java from $JDK_BIN, else PATH. CMake, Ninja, Python on
-# PATH. build/glslang/StandAlone/glslang.exe (tools/build.sh) compiles the present pass.
+# Tools, used in place; for each piece the first of:
+#   clang, lld, llvm-strip  FURIA_LLVM_ROOT; ANDROID_NDK_ROOT (or ANDROID_NDK_HOME):
+#                           toolchains/llvm/prebuilt/<host>/; $FURIA_REF/toolchain/llvm
+#   sysroot, clang runtime  FURIA_NDK_ROOT; the same NDK prebuilt folder;
+#                           $FURIA_ANDROID/toolchain/android/ndk
+#   build-tools, android.jar  ANDROID_HOME (or ANDROID_SDK_ROOT); $FURIA_ANDROID/
+#                           toolchain/android/sdk. build-tools ANDROID_BUILD_TOOLS, else
+#                           37.0.0 if present, else the newest; platforms/android-36.
+#   debug key               $FURIA_ANDROID/toolchain/android/debug.keystore;
+#                           ~/.android/debug.keystore; else build/android/debug.keystore,
+#                           made once with keytool (androiddebugkey, passwords android).
+# javac, java, keytool from $JDK_BIN, else PATH. CMake, Ninja, Python on PATH.
+# build/glslang/StandAlone/glslang.exe (tools/build.sh) compiles the present pass.
 #
 # The APK: the manifest and res/ (aapt2), classes.dex, lib/arm64-v8a/libfurialwp.so
 # (debug sections stripped, stored, 16 KB aligned), assets/data/ = data/ (records,
-# .spv, fury.env, fury_menu_eq.bin; deflated), assets/examples/ = the three CC0 example
-# models of models/User/CC0/ (3dbenchy, spot, suzanne; the build fails without them).
+# .spv, fury.env, fury_menu_eq.bin; deflated), assets/examples/ = the three example
+# models of examples/ (3dbenchy, spot, suzanne; the build fails without them).
 # No other model and no game file: the user's models come from the folder they pick
 # (android/README.md).
 #
 # Overrides: ANDROID_API_LEVEL (minSdkVersion and the NDK API level, default 24),
-# JDK_BIN, FURIA_LLVM_ROOT, FURIA_NDK_ROOT.
+# JDK_BIN, FURIA_LLVM_ROOT, FURIA_NDK_ROOT, ANDROID_BUILD_TOOLS.
 #
 # Release signing: FURIA_RELEASE_KS=<keystore> (FURIA_RELEASE_ALIAS, default furia-lwp)
 # signs with that key instead, into build/android/furia-lwp-release.apk; apksigner asks
@@ -31,17 +40,56 @@ set -euo pipefail
 export MSYS_NO_PATHCONV=1
 
 ROOT=$(cygpath -m "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)")
-[[ -n ${FURIA_REF:-} || -n ${FURIA_LLVM_ROOT:-} ]] || { echo "error: set FURIA_REF (the FURIA checkout: its toolchain/llvm)" >&2; exit 1; }
-[[ -n ${FURIA_ANDROID:-} ]] || { echo "error: set FURIA_ANDROID (the furia-android checkout: its toolchain/android)" >&2; exit 1; }
-TOOLSET=$(cygpath -m "$FURIA_ANDROID")/toolchain/android
-LLVM=${FURIA_LLVM_ROOT:-$(cygpath -m "${FURIA_REF:-}")/toolchain/llvm}
-NDK=${FURIA_NDK_ROOT:-$TOOLSET/ndk}
+die() { echo "error: $*" >&2; exit 1; }
 API=${ANDROID_API_LEVEL:-24}
 TARGET_SDK=36
-BT=$TOOLSET/sdk/build-tools/37.0.0
-ANDROID_JAR=$TOOLSET/sdk/platforms/android-$TARGET_SDK/android.jar
-KEYSTORE=$TOOLSET/debug.keystore
 OUT=$ROOT/build/android
+
+# Where each piece comes from, first found: the explicit FURIA_* root, then a stock
+# SDK / NDK (ANDROID_HOME or ANDROID_SDK_ROOT; ANDROID_NDK_ROOT or ANDROID_NDK_HOME),
+# then $FURIA_ANDROID/toolchain/android and $FURIA_REF/toolchain/llvm.
+TOOLSET=
+[[ -n ${FURIA_ANDROID:-} ]] && TOOLSET=$(cygpath -m "$FURIA_ANDROID")/toolchain/android
+STD_SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+STD_NDK=${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}
+NDK_PREBUILT=
+if [[ -n $STD_NDK ]]; then
+    STD_NDK=$(cygpath -m "$STD_NDK")
+    [[ -d $STD_NDK/toolchains/llvm/prebuilt ]] \
+        || die "ANDROID_NDK_ROOT=$STD_NDK: no toolchains/llvm/prebuilt/ (not an NDK root?)"
+    hosts=("$STD_NDK"/toolchains/llvm/prebuilt/*/)
+    (( ${#hosts[@]} == 1 )) && [[ -d ${hosts[0]} ]] \
+        || die "expected one host under $STD_NDK/toolchains/llvm/prebuilt/, found: ${hosts[*]}"
+    NDK_PREBUILT=${hosts[0]%/}
+fi
+# LLVM: clang, lld, llvm-strip, llvm-readelf (bin/).
+if [[ -n ${FURIA_LLVM_ROOT:-} ]]; then LLVM=$FURIA_LLVM_ROOT
+elif [[ -n $NDK_PREBUILT ]]; then LLVM=$NDK_PREBUILT
+elif [[ -n ${FURIA_REF:-} ]]; then LLVM=$(cygpath -m "$FURIA_REF")/toolchain/llvm
+else die "no clang: set ANDROID_NDK_ROOT (a stock NDK), or FURIA_LLVM_ROOT, or FURIA_REF"; fi
+# NDK pieces: sysroot/ and lib/clang/<v>/ (the clang runtime). A stock NDK's prebuilt
+# host folder holds both, as $FURIA_ANDROID/toolchain/android/ndk does.
+if [[ -n ${FURIA_NDK_ROOT:-} ]]; then NDK=$FURIA_NDK_ROOT
+elif [[ -n $NDK_PREBUILT ]]; then NDK=$NDK_PREBUILT
+elif [[ -n $TOOLSET ]]; then NDK=$TOOLSET/ndk
+else die "no NDK: set ANDROID_NDK_ROOT (a stock NDK), or FURIA_NDK_ROOT, or FURIA_ANDROID"; fi
+# SDK: build-tools/<v>/ and platforms/android-36/android.jar.
+if [[ -n $STD_SDK ]]; then
+    SDK=$(cygpath -m "$STD_SDK"); SDK_VAR=ANDROID_HOME
+    [[ -n ${ANDROID_HOME:-} ]] || SDK_VAR=ANDROID_SDK_ROOT
+elif [[ -n $TOOLSET ]]; then SDK=$TOOLSET/sdk; SDK_VAR=FURIA_ANDROID
+else die "no Android SDK: set ANDROID_HOME (or ANDROID_SDK_ROOT), or FURIA_ANDROID"; fi
+# build-tools: ANDROID_BUILD_TOOLS, else 37.0.0 when present, else the newest present.
+if [[ -n ${ANDROID_BUILD_TOOLS:-} ]]; then BT_VER=$ANDROID_BUILD_TOOLS
+elif [[ -d $SDK/build-tools/37.0.0 ]]; then BT_VER=37.0.0
+else
+    BT_VER=$(ls -1 "$SDK/build-tools" 2>/dev/null | sort -V | tail -n 1 || true)
+    [[ -n $BT_VER ]] || die "no $SDK/build-tools/<version>/ (install build-tools, or set $SDK_VAR)"
+fi
+BT=$SDK/build-tools/$BT_VER
+[[ -d $BT ]] || die "no $BT (ANDROID_BUILD_TOOLS=$BT_VER?)"
+ANDROID_JAR=$SDK/platforms/android-$TARGET_SDK/android.jar
+[[ -f $ANDROID_JAR ]] || die "missing $ANDROID_JAR (install platform android-$TARGET_SDK in the SDK of $SDK_VAR)"
 GLSLANG=$ROOT/build/glslang/StandAlone/glslang.exe
 RELEASE_KS=
 RELEASE_ALIAS=${FURIA_RELEASE_ALIAS:-furia-lwp}
@@ -55,16 +103,44 @@ if [[ -n ${JDK_BIN:-} ]]; then
 else
     JAVAC=$(command -v javac || true); JAVA=$(command -v java || true)
 fi
-for f in "$BT/aapt2.exe" "$BT/zipalign.exe" "$BT/lib/apksigner.jar" "$BT/lib/d8.jar" "$ANDROID_JAR" "$KEYSTORE" \
-         "$LLVM/bin/clang.exe" "$LLVM/bin/llvm-strip.exe" "$GLSLANG"; do
-    [[ -f $f ]] || { echo "error: missing $f" >&2; exit 1; }
+for f in "$BT/aapt2.exe" "$BT/zipalign.exe" "$BT/lib/apksigner.jar" "$BT/lib/d8.jar"; do
+    [[ -f $f ]] || die "missing $f (build-tools $BT_VER in the SDK of $SDK_VAR; or set ANDROID_BUILD_TOOLS)"
 done
+for f in "$LLVM/bin/clang.exe" "$LLVM/bin/ld.lld.exe" "$LLVM/bin/llvm-strip.exe" "$LLVM/bin/llvm-readelf.exe"; do
+    [[ -f $f ]] || die "missing $f (set ANDROID_NDK_ROOT, FURIA_LLVM_ROOT or FURIA_REF)"
+done
+[[ -f $GLSLANG ]] || die "missing $GLSLANG (run bash tools/build.sh first)"
 for f in "$JAVAC" "$JAVA"; do
-    [[ -n $f && ( -f $f || -f $f.exe ) ]] || { echo "error: no javac/java (set JDK_BIN)" >&2; exit 1; }
+    [[ -n $f && ( -f $f || -f $f.exe ) ]] || die "no javac/java (set JDK_BIN to the JDK's bin/)"
 done
 
 step() { printf '\n== %s\n' "$*"; }
 mkdir -p "$OUT"
+
+# Debug key: $FURIA_ANDROID's, else ~/.android/debug.keystore, else one made here once
+# (build/android/debug.keystore, the standard debug parameters) and kept for later builds.
+KEYSTORE=
+if [[ -z $RELEASE_KS ]]; then
+    if [[ -n $TOOLSET && -f $TOOLSET/debug.keystore ]]; then KEYSTORE=$TOOLSET/debug.keystore
+    elif [[ -f $HOME/.android/debug.keystore ]]; then KEYSTORE=$(cygpath -m "$HOME/.android/debug.keystore")
+    else
+        KEYSTORE=$OUT/debug.keystore
+        if [[ ! -f $KEYSTORE ]]; then
+            KEYTOOL=$(dirname "$JAVA")/keytool
+            [[ -f $KEYTOOL || -f $KEYTOOL.exe ]] || die "no keytool beside $JAVA (set JDK_BIN)"
+            echo "debug key: none found; making $KEYSTORE (alias androiddebugkey, passwords android)"
+            "$KEYTOOL" -genkeypair -keystore "$KEYSTORE" -storetype PKCS12 -storepass android \
+                -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1 \
+                || { rm -f "$KEYSTORE"; die "keytool could not make $KEYSTORE"; }
+        fi
+    fi
+fi
+
+echo "clang:       $LLVM"
+echo "NDK:         $NDK"
+echo "SDK:         $SDK (build-tools $BT_VER)"
+if [[ -n $KEYSTORE ]]; then echo "debug key:   $KEYSTORE"; fi
 
 step "present pass (glslang)"
 mkdir -p "$OUT/gen"
@@ -109,8 +185,8 @@ assets=()
 for f in "$ROOT"/data/*; do assets+=("assets/data/$(basename "$f")=$f"); done
 # The example models (ModelFolder.EXAMPLES), these three only.
 for n in 3dbenchy spot suzanne; do
-    f=$ROOT/models/User/CC0/$n.points2
-    [[ -f $f ]] || { echo "error: missing $f (the example models: models/User/CC0/, CC0, kept out of git)" >&2; exit 1; }
+    f=$ROOT/examples/$n.points2
+    [[ -f $f ]] || die "missing $f (the example models, tracked in examples/)"
     assets+=("assets/examples/$n.points2=$f")
 done
 python "$ROOT/android/apk_add.py" "$OUT/unaligned.apk" --stored "lib/arm64-v8a/libfurialwp.so=$APK_LIB" \

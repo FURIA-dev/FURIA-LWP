@@ -120,26 +120,53 @@ set, `.points2` files at any depth. Its URI is in the app's SharedPreferences (`
 - **On confirm:** a tree with no `.points2` anywhere gets an `Examples` folder (made if not
   there) with the three examples; a tree with any model is left as it is. A provider that
   cannot make the folder or take the files: a message, the built-in examples play.
-- **Examples:** `models/User/CC0/` (3dbenchy, spot: CC0 / public domain; suzanne: GPL v3 or later, the user's decision to ship it; credits in the root README; ~2.5 MB), packed as
+- **Examples:** `examples/` at the repository root (3dbenchy: public domain; spot: CC0;
+  suzanne: GPL v2 or later; their own licences, not the repository's; credits, sources
+  and the `convert_model.py` lines in `examples/README.md`; ~2.5 MB), packed as
   `assets/examples/` by `build-apk.sh`, which fails without them. No other model goes in
   the APK; `models/` is ignored by git.
 
 ## Build
 
 From the repository root in Git Bash, after `bash tools/build.sh` (its glslang
-compiles the present pass):
+compiles the present pass). CMake, Ninja and Python on PATH; a JDK (`JDK_BIN`, else
+PATH). Output: `build/android/furia-lwp.apk`; nothing is written outside `build/`.
+
+With a stock Android SDK and NDK (Android Studio's, or the command-line tools):
+
+```bash
+ANDROID_HOME=<sdk> ANDROID_NDK_ROOT=<ndk> JDK_BIN=<jdk>/bin bash android/build-apk.sh
+```
+
+- SDK (`ANDROID_HOME`, or `ANDROID_SDK_ROOT`): `platforms/android-36` and a
+  `build-tools/<version>` (aapt2, zipalign, apksigner, d8): `ANDROID_BUILD_TOOLS` if
+  set, else 37.0.0 if present, else the newest.
+- NDK (`ANDROID_NDK_ROOT`, or `ANDROID_NDK_HOME`): clang, lld, llvm-strip, the sysroot
+  and the clang runtime, all from `toolchains/llvm/prebuilt/<host>/`; no other LLVM.
+  The NDK's own CMake toolchain file is not used (`android/toolchain-arm64.cmake`).
+- Debug key: `~/.android/debug.keystore` (Android Studio's) if there, else
+  `build/android/debug.keystore`, made once by keytool (alias `androiddebugkey`,
+  passwords `android`) and kept. An APK signed by another key does not install over
+  this one (`adb uninstall furia.lwp` first, losing the app's settings).
+
+With the FURIA checkouts (the maintainer's layout):
 
 ```bash
 FURIA_REF=<FURIA checkout> FURIA_ANDROID=<furia-android checkout> \
-JDK_BIN=<jdk>/bin bash android/build-apk.sh      # -> build/android/furia-lwp.apk
+JDK_BIN=<jdk>/bin bash android/build-apk.sh
 ```
 
-Used in place, nothing written there: `$FURIA_REF/toolchain/llvm` (clang, lld),
-`$FURIA_ANDROID/toolchain/android` (NDK sysroot and clang runtime, build-tools
-37.0.0, `android-36/android.jar`, `debug.keystore`). `JDK_BIN` falls back to PATH.
+Used in place: `$FURIA_REF/toolchain/llvm` (clang, lld), `$FURIA_ANDROID/toolchain/android`
+(NDK sysroot and clang runtime, build-tools 37.0.0, `android-36/android.jar`,
+`debug.keystore`).
+
+Each piece is taken from the first that is set: `FURIA_LLVM_ROOT` (an LLVM's root,
+`bin/clang`) and `FURIA_NDK_ROOT` (`sysroot/`, `lib/clang/<v>/`), then the stock SDK and
+NDK, then `$FURIA_ANDROID` / `$FURIA_REF`. The paths used are printed first. The debug key
+is `$FURIA_ANDROID`'s whenever that is set.
 minSdk 24 (`ANDROID_API_LEVEL`), targetSdk 36; Vulkan 1.3 required by the renderer.
 
-**Release signing.** The default is `debug.keystore`. With a keystore of your own:
+**Release signing.** The default is the debug key above. With a keystore of your own:
 
 ```bash
 FURIA_RELEASE_KS=<path to your keystore> [FURIA_RELEASE_ALIAS=furia-lwp] \

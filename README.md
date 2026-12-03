@@ -35,7 +35,9 @@ The same backdrop as a standard Android live wallpaper.
 
 - **Needs:** Android 7.0 or newer, a 64-bit Arm phone and a GPU driver
   with **Vulkan 1.3**. In practice that means a fairly recent phone; the
-  Android version alone does not guarantee it.
+  Android version alone does not guarantee it. Support for older Vulkan
+  versions will be attempted later; if it happens it will most likely
+  stay Android-only.
 - **Tested on:** Nubia Z50S Pro, Samsung Galaxy Z Fold6.
 
 1. Install `furia-lwp.apk` from the latest release and open **FURIA-LWP**.
@@ -67,7 +69,8 @@ hidden on Android 9 and older.
 
 ## Coming
 
-- On Android: framing for tall and square screens, older phones.
+- On Android: framing for tall and square screens; an attempt at Vulkan
+  versions older than 1.3 (most likely Android-only if it happens).
 - RGB mode, a camera adjustment for models that are not ship-shaped,
   `.pmd` / `.vmd` support, a standalone converter, an icon, lower memory
   use.
@@ -79,6 +82,23 @@ hidden on Android 9 and older.
 
 Git Bash, MinGW-w64 (g++ 14), CMake, Ninja, Python 3: `bash tools/build.sh`.
 No Vulkan SDK is needed.
+
+**Android** (also from Git Bash on Windows, after `tools/build.sh`; no
+Gradle, no Android Studio):
+
+```bash
+ANDROID_HOME=<sdk> ANDROID_NDK_ROOT=<ndk> JDK_BIN=<jdk>/bin bash android/build-apk.sh
+```
+
+- An Android SDK with `platforms;android-36` and a build-tools version,
+  an NDK (its own clang is used), a JDK.
+- The example models it packs are in [`examples/`](examples/README.md).
+- This layout was tested with a stand-in assembled from our own
+  toolchain, not yet with a stock NDK: an issue is welcome if it fails.
+
+The result is `build/android/furia-lwp.apk`, signed with the debug key.
+[`android/README.md`](android/README.md) has the details, the overrides
+and release signing.
 
 `docs/` has the working notes: [status](docs/STATUS.md), the
 [renderer](docs/renderer.md), the [backdrop's logic](docs/background_logic.md),
@@ -107,7 +127,7 @@ as an overseer and Opus 5.5 on Extra as the "engineer" which is nearly the same 
   [Spot](https://www.cs.cmu.edu/~kmcrane/Projects/ModelRepository/) by
   Keenan Crane (CC0), [3DBenchy](https://www.3dbenchy.com) by Creative
   Tools (public domain), and Suzanne by Willem-Paul van Overbruggen, from
-  [Blender](https://www.blender.org) (GPL v3 or later).
+  [Blender](https://www.blender.org) (GPL v2 or later).
 
 ## Licence and legal
 

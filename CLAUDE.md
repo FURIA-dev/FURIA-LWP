@@ -4,7 +4,8 @@ Guidance for Claude Code in this folder.
 
 ## What this is
 
-A Windows animated desktop background: WipEout HD Fury's menu backdrop
+A Windows animated desktop background and an Android live wallpaper
+(`android/`, same core): WipEout HD Fury's menu backdrop
 (`BackgroundAnimFury`) drawn natively with Vulkan, 1:1 with the game, at the
 lowest CPU and GPU cost. The game's CPU logic is reimplemented by hand; its
 shaders are translated once, offline. Nothing of the PS3 (PPU, SPU, FIFO, draw
@@ -46,7 +47,8 @@ Parity with the reference: `docs/PARITY_TODO.md` (closed 2026-11-26).
   listings, extracted game data. Nothing from it in anything published.
   `data/` is its publishable derivative (`tools/make_data.py`): no game
   file verbatim, no ship geometry. `models/` and the user's test files in
-  the root stay private too.
+  the root stay private too; the three example clouds in `examples/` are
+  the only models tracked (the user, 12-03).
 - **No emulation at run time.** Game code is read (from `work/recompiled`, our
   listings), then written natively. The copies in `engine/ps3recomp` are for the
   offline tools only (`fury_record`, `rec_spirv`, `fury_ab`).
@@ -64,10 +66,16 @@ Parity with the reference: `docs/PARITY_TODO.md` (closed 2026-11-26).
   shared change must leave Windows bit-identical. `$FURIA_ANDROID` (the
   user's Android port of FURIA, its toolchain and adb) is read-only like
   the reference and used in place. The phone is the user's own and runs
-  our wallpaper as theirs: our package only, `install -r` never
-  uninstall, no system setting, never "Set wallpaper", no power keys,
-  never take the screen while they use it. Low battery drain and GPU load
-  first; never below 720p with 2x MSAA.
+  the release-signed APK as their wallpaper: our package only, no
+  uninstall without their word (a debug build does not install over
+  it), no system setting, never "Set wallpaper", no power keys, never
+  take the screen unless they say it is free. Low battery drain and GPU
+  load first; never below 720p with 2x MSAA.
+- Release APKs are signed by the user with their own key and password
+  (`FURIA_RELEASE_KS`): never ask for, type or store the password; give
+  them the command, verify the result.
+- The user edits `README.md` on GitHub and says when: fetch and
+  fast-forward before editing it; always fetch before a commit.
 - Downloads need the user's word in chat, and the main session makes
   them: the engineer will not download on a relayed approval.
 - Docs: write for a smart reader; no over-explaining.

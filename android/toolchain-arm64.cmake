@@ -1,19 +1,24 @@
-# CMake toolchain file: Android arm64 (arm64-v8a), the reference's LLVM (clang, lld)
-# used in place, the sysroot and runtime libraries of an NDK used in place.
+# CMake toolchain file: Android arm64 (arm64-v8a), an LLVM (clang, lld) and the sysroot
+# and runtime libraries of an NDK, used in place.
 #
 #   cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=android/toolchain-arm64.cmake \
 #         -DFURIA_LLVM_ROOT=<llvm> -DFURIA_NDK_ROOT=<ndk> -DANDROID_API_LEVEL=24 ...
 #
-# The roots default to $FURIA_REF/toolchain/llvm and $FURIA_ANDROID/toolchain/android/ndk
-# (android/build-apk.sh passes them). Nothing is written in either.
+# FURIA_LLVM_ROOT holds bin/clang; FURIA_NDK_ROOT holds sysroot/ and lib/clang/<v>/.
+# Both default to a stock NDK's toolchains/llvm/prebuilt/<host>/ (ANDROID_NDK_ROOT or
+# ANDROID_NDK_HOME), else to $FURIA_REF/toolchain/llvm and
+# $FURIA_ANDROID/toolchain/android/ndk (android/build-apk.sh passes them). Nothing is
+# written in any of them.
 #
 # CMAKE_SYSTEM_NAME is Linux, not Android: CMake's Android platform modules want a
-# complete NDK. The triple aarch64-linux-android<API> gives the compiler __ANDROID__,
-# bionic and the API level. CMake then also sets LINUX and UNIX: test ANDROID first.
+# complete NDK, and this file serves the reduced one of $FURIA_ANDROID too. The triple
+# aarch64-linux-android<API> gives the compiler __ANDROID__, bionic and the API level.
+# CMake then also sets LINUX and UNIX: test ANDROID first.
 #
 # Linking points the driver's resource directory at the NDK's clang runtime
 # (<ndk>/lib/clang/<v>: builtins, libunwind), since the reference's clang carries only
-# Windows runtimes; the C++ runtime is static (-static-libstdc++).
+# Windows runtimes (for the NDK's own clang it is its own resource directory); the C++
+# runtime is static (-static-libstdc++).
 #
 # Flags for every C and C++ target:
 #   -fsigned-char      char is unsigned on arm64 Android, signed on x86-64 Windows,
@@ -28,12 +33,33 @@
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR aarch64)
 
-if(DEFINED ENV{FURIA_REF})
+# A stock NDK (ANDROID_NDK_ROOT, else ANDROID_NDK_HOME): its prebuilt host folder,
+# toolchains/llvm/prebuilt/<host>/, holds bin/ (clang, lld), sysroot/ and lib/clang/<v>/.
+# Looked at only when a root is not given (build-apk.sh gives both).
+set(_furia_ndk_prebuilt "")
+foreach(_furia_var ANDROID_NDK_ROOT ANDROID_NDK_HOME)
+    if((NOT FURIA_LLVM_ROOT OR NOT FURIA_NDK_ROOT)
+       AND NOT _furia_ndk_prebuilt AND NOT "$ENV{${_furia_var}}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{${_furia_var}}" _furia_std_ndk)
+        file(GLOB _furia_ndk_prebuilt LIST_DIRECTORIES true "${_furia_std_ndk}/toolchains/llvm/prebuilt/*")
+        list(LENGTH _furia_ndk_prebuilt _furia_n)
+        if(NOT _furia_n EQUAL 1)
+            message(FATAL_ERROR "${_furia_var}: expected one host under "
+                    "${_furia_std_ndk}/toolchains/llvm/prebuilt, found: ${_furia_ndk_prebuilt}")
+        endif()
+    endif()
+endforeach()
+# Defaults, first of: the stock NDK, then $FURIA_REF / $FURIA_ANDROID.
+if(_furia_ndk_prebuilt)
+    set(_furia_llvm_default "${_furia_ndk_prebuilt}")
+elseif(DEFINED ENV{FURIA_REF})
     set(_furia_llvm_default "$ENV{FURIA_REF}/toolchain/llvm")
 else()
     set(_furia_llvm_default "")
 endif()
-if(DEFINED ENV{FURIA_ANDROID})
+if(_furia_ndk_prebuilt)
+    set(_furia_ndk_default "${_furia_ndk_prebuilt}")
+elseif(DEFINED ENV{FURIA_ANDROID})
     set(_furia_ndk_default "$ENV{FURIA_ANDROID}/toolchain/android/ndk")
 else()
     set(_furia_ndk_default "")
@@ -56,12 +82,12 @@ else()
 endif()
 set(_furia_bin "${FURIA_LLVM_ROOT}/bin")
 if(NOT EXISTS "${_furia_bin}/clang${_furia_exe}")
-    message(FATAL_ERROR "no clang in '${_furia_bin}': set FURIA_REF or FURIA_LLVM_ROOT")
+    message(FATAL_ERROR "no clang in '${_furia_bin}': set ANDROID_NDK_ROOT, FURIA_LLVM_ROOT or FURIA_REF")
 endif()
 if(NOT ANDROID_API_LEVEL MATCHES "^[0-9]+$"
    OR NOT EXISTS "${FURIA_NDK_ROOT}/sysroot/usr/lib/aarch64-linux-android/${ANDROID_API_LEVEL}/crtbegin_so.o")
     message(FATAL_ERROR "ANDROID_API_LEVEL=${ANDROID_API_LEVEL}: not in '${FURIA_NDK_ROOT}/sysroot' "
-            "(set FURIA_ANDROID or FURIA_NDK_ROOT)")
+            "(set ANDROID_NDK_ROOT, FURIA_NDK_ROOT or FURIA_ANDROID)")
 endif()
 file(GLOB _furia_ndk_rt LIST_DIRECTORIES true "${FURIA_NDK_ROOT}/lib/clang/*")
 list(LENGTH _furia_ndk_rt _furia_n)
