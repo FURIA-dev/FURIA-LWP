@@ -264,6 +264,13 @@ public class SettingsActivity extends Activity {
             name = pi.versionName;
             code = pi.versionCode;
         } catch (PackageManager.NameNotFoundException e) { /* "?" */ }
+        Button credits = new Button(this);
+        credits.setText(R.string.credits);
+        credits.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle(R.string.credits)
+                .setMessage(R.string.credits_text).setPositiveButton(R.string.ok, null).show());
+        row = row();
+        row.addView(credits, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        list.addView(row);
         note(getString(R.string.version, name, code));
     }
 

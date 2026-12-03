@@ -35,6 +35,7 @@ for title, files in [
     ("Vulkan-Headers (https://github.com/KhronosGroup/Vulkan-Headers), Apache-2.0 OR MIT",
      ["third_party/vulkan-headers/LICENSE.md", "third_party/vulkan-headers/LICENSES/MIT.txt", "third_party/vulkan-headers/LICENSES/Apache-2.0.txt"]),
     ("glslang (https://github.com/KhronosGroup/glslang), used to build the shipped SPIR-V in data/", ["third_party/glslang/LICENSE.txt"]),
+    ("SPIRV-Tools (https://github.com/KhronosGroup/SPIRV-Tools), Apache-2.0, used to optimise the shipped SPIR-V in data/", ["third_party/spirv-tools/LICENSE"]),
     ("Linked statically from the toolchain: the MinGW-w64 runtime and winpthreads\n(https://www.mingw-w64.org, their own permissive licences) and the GCC runtime\nlibraries libgcc and libstdc++ (GPL-3.0 with the GCC Runtime Library Exception)", []),
 ]:
     parts.append(bar + "\n" + title + "\n" + bar)

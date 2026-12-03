@@ -139,6 +139,8 @@
 
     <!-- Default, about -->
     <string name="sec_other">Other</string>
+    <string name="credits">Credits</string>
+    <string name="credits_text">FURIA-LWP, by FURIA-dev. An unofficial fan project: not affiliated with or endorsed by Sony Interactive Entertainment. No game files are included.\n\nExample models, converted to point clouds:\n• Spot, by Keenan Crane (CC0)\n• 3DBenchy, by Creative Tools (public domain)\n• Suzanne, by Willem-Paul van Overbruggen, from Blender (GPL v3 or later)\n\nBuilt with zlib, glslang, SPIRV-Tools and Vulkan-Headers. Source and licences: github.com/FURIA-dev/FURIA-LWP</string>
     <string name="model_folder">Model folder</string>
     <string name="model_folder_none">No folder picked</string>
     <string name="model_folder_unavailable">%1$s (unavailable)</string>
