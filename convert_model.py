@@ -1,6 +1,6 @@
 """Convert a 3D model to a .points2 point cloud for the Fury background.
 
-Drop a model (.fbx binary, .obj, .pmx) onto convert_model.bat, or run:
+Drop a model (.fbx binary, .obj, .stl, .pmx) onto convert_model.bat, or run:
 
   python convert_model.py <model> [options]
 
@@ -58,6 +58,22 @@ def read_obj(path):
     V = np.array(V, dtype=np.float64).reshape(-1, 3)
     T = np.array(T, dtype=np.int64).reshape(-1, 3)
     return V[T], None
+
+
+def read_stl(path):
+    """Binary or ASCII STL; up is z (the 3D-printing convention). A binary file is
+    told by its size, since some begin with "solid" too."""
+    d = open(path, "rb").read()
+    if len(d) >= 84 and len(d) == 84 + 50 * struct.unpack("<I", d[80:84])[0]:
+        n = struct.unpack("<I", d[80:84])[0]
+        rec = np.frombuffer(d, dtype=np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]),
+                            count=n, offset=84)
+        T = rec["v"].astype(np.float64)
+    else:
+        V = [[float(x) for x in ln.split()[1:4]] for ln in d.decode("utf-8", "replace").splitlines()
+             if ln.strip().startswith("vertex")]
+        T = np.array(V, dtype=np.float64).reshape(-1, 3, 3)
+    return T, "z"
 
 
 class Fbx:
@@ -416,8 +432,10 @@ def main(argv):
         T, up = read_fbx(src)
     elif ext == ".obj":
         T, up = read_obj(src)
+    elif ext == ".stl":
+        T, up = read_stl(src)
     else:
-        raise SystemExit(f"{src}: unsupported format (binary .fbx, .obj, .pmx)")
+        raise SystemExit(f"{src}: unsupported format (binary .fbx, .obj, .stl, .pmx)")
     T = T[np.isfinite(T).all(axis=(1, 2))]
     print(f"{os.path.basename(src)}: {len(T)} triangles, up axis {opt['up'] or up or 'y'}")
     T = fit(orient(T, opt["up"] or up or "y", opt["front"] or front, opt["flip"]), opt["size"])

@@ -11,7 +11,9 @@ set(FURIA_GEN_DIR "" CACHE PATH "present_vert.h, present_frag.h")
 
 add_library(furialwp SHARED
     jni/furia_lwp.cpp
+    jni/furia_audio.cpp
     jni/furia_prof.cpp
+    jni/furia_settings.cpp
     ${FURIA_ROOT}/src/vk.cpp
     ${FURIA_ROOT}/src/player.cpp
     ${FURIA_ROOT}/src/fury_logic.cpp

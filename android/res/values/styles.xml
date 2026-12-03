@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The settings screen's theme: the platform's Material, light here, dark in values-night
+     (the system's dark mode); switches, boxes, radio marks and sliders in the system's
+     accent (colors.xml). No action bar: the screen draws its own title, edge to edge. -->
+<resources>
+    <style name="FuriaTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">@color/furia_accent</item>
+        <item name="android:colorControlActivated">@color/furia_accent</item>
+        <item name="android:alertDialogTheme">@style/FuriaDialog</item>
+    </style>
+    <!-- Dialogs (the (i) texts, the colour picker, the model folder): the same accent. -->
+    <style name="FuriaDialog" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">@color/furia_accent</item>
+        <item name="android:colorControlActivated">@color/furia_accent</item>
+    </style>
+</resources>

@@ -3,8 +3,13 @@
 #include "../tools/recorder/fury_rec.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <set>
+#include <thread>
 #include <cstring>
+#include <cmath>
 #include <map>
 #include <tuple>
 
@@ -102,6 +107,71 @@ void fury_mem_stage(const char* what)
     fflush(f);
     last = now;
     last_v = v;
+}
+
+// ---- FURY_TIME_LOG / fury_time_mark ------------------------------------------
+
+void (*fury_time_mark)(const char* what, bool step) = nullptr;
+
+static FILE* fury_time_log()
+{
+    static FILE* f = nullptr;
+    static bool tried = false;
+    if (!tried) { tried = true; if (const char* p = getenv("FURY_TIME_LOG")) f = fopen(p, "a"); }
+    return f;
+}
+
+bool fury_time_on() { return fury_time_mark || fury_time_log(); }
+
+// The time of a scope added to `ms` (and one to `n`) when `on`.
+namespace {
+struct TimeAdd {
+    bool on; double& ms; uint32_t* n; std::chrono::steady_clock::time_point t0;
+    TimeAdd(bool on_, double& ms_, uint32_t* n_) : on(on_), ms(ms_), n(n_)
+    { if (on) t0 = std::chrono::steady_clock::now(); }
+    ~TimeAdd()
+    {
+        if (!on) return;
+        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (n) (*n)++;
+    }
+};
+}
+
+void Player::time_stage(const char* what)
+{
+    char b[320];
+    snprintf(b, sizeof b, "%s (within: %u pipelines made %.1f ms, %u images %.1f ms, %u sets %.1f ms)",
+             what, time_pipes_, time_pipe_ms_, time_images_, time_image_ms_, time_sets_, time_set_ms_);
+    fury_time_stage(b);
+    if (!time_pipe_list_.empty()) fury_time_note(("player: the step's pipelines (id:ms, in order):" + time_pipe_list_).c_str());
+    time_pipe_list_.clear();
+    time_pipe_ms_ = time_image_ms_ = time_set_ms_ = 0;
+    time_pipes_ = time_images_ = time_sets_ = 0;
+}
+
+static std::chrono::steady_clock::time_point fury_time_last = std::chrono::steady_clock::now();
+
+void fury_time_stage(const char* what)
+{
+    if (fury_time_mark) { fury_time_mark(what, true); return; }
+    FILE* f = fury_time_log();
+    if (!f) return;
+    const auto now = std::chrono::steady_clock::now();
+    fprintf(f, "time %8.2f ms  %s\n", std::chrono::duration<double, std::milli>(now - fury_time_last).count(), what);
+    fflush(f);
+    fury_time_last = std::chrono::steady_clock::now();
+}
+
+void fury_time_note(const char* what)
+{
+    if (fury_time_mark) { fury_time_mark(what, false); return; }
+    FILE* f = fury_time_log();
+    if (!f) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    fprintf(f, "              %s\n", what);
+    fflush(f);
+    fury_time_last += std::chrono::steady_clock::now() - t0;   // the note's own time is no step's
 }
 
 // ---- Gpu ------------------------------------------------------------------
@@ -382,6 +452,7 @@ static const uint32_t kTextureBinding = 16, kSamplerBinding = 48;   // rsx_shade
 
 Player::~Player()
 {
+    premake_join();   // its pipelines into the maps, destroyed below
     if (!g.device) return;
     vkDeviceWaitIdle(g.device);
     auto free_image = [&](Image& im) {
@@ -422,7 +493,9 @@ bool Player::load(const std::string& rec_path, const std::string& spv_path, std:
 {
     std::vector<uint8_t> spv;
     mem_on_ = fury_mem_log() != nullptr;
+    time_on_ = fury_time_on();
     if (mem_on_) fury_mem_stage("player: load");
+    if (time_on_) fury_time_stage("player: load");
     if (!read_file(rec_path, rec_) || rec_.size() < 8 || memcmp(rec_.data(), "FREC", 4)) { err = "cannot read " + rec_path; return false; }
     uint32_t ver; memcpy(&ver, &rec_[4], 4);
     if (ver != FREC_VERSION) { err = rec_path + ": frame.rec version " + std::to_string(ver); return false; }
@@ -449,6 +522,7 @@ bool Player::load(const std::string& rec_path, const std::string& spv_path, std:
         for (auto& kv : pipes_) mem_spirv_ += 4 * (kv.second.vs.capacity() + kv.second.ps.capacity());
         fury_mem_stage("player: record and SPIR-V read");
     }
+    if (time_on_) fury_time_stage("player: record and SPIR-V read");
 
     // set 0: VPConst b0, PSConstants b1, rsx_tex[16] t0, rsx_samp[16] s0 (rsx_shader_spirv.h)
     const VkShaderStageFlags both = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -486,6 +560,7 @@ bool Player::load(const std::string& rec_path, const std::string& spv_path, std:
     upload(dummy_, 0, 0, 0, 1, 1, magenta, 4);
     g.submit_wait();
     if (mem_on_) fury_mem_stage("player: ring and dummy");
+    if (time_on_) fury_time_stage("player: layouts, pool, ring, dummy");
     return true;
 }
 
@@ -517,6 +592,7 @@ bool Player::make_buffer(Buffer& bf, VkDeviceSize size, VkBufferUsageFlags usage
 bool Player::make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t mips, bool target,
                         VkSampleCountFlagBits samples)
 {
+    const TimeAdd timed(time_on_, time_image_ms_, &time_images_);
     const bool depth = fmt == g.depth_format || (fmt == g.depth_only_format && fmt != VK_FORMAT_UNDEFINED);
     VkImageCreateInfo ici{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt; ici.extent = { w, h, 1 };
@@ -694,15 +770,61 @@ static uint32_t ms_key_of(uint32_t si, uint32_t aa)
     return si ? (si | a2c | a2one | (aa & 0xFFFF0000u)) : (a2c | a2one);
 }
 
+uint64_t Player::pipe_key(bool with_depth, uint32_t ms_key, bool instanced, VkFormat depth_fmt) const
+{
+    return (uint64_t)ms_key << 1 | (with_depth ? 1u : 0u) | (instanced ? 1ull << 40 : 0u) |
+           (depth_fmt != g.depth_format ? 1ull << 41 : 0u);
+}
+
+static uint64_t ms_pipe_key(uint32_t op, bool square, VkFormat fmt)
+{
+    return (uint64_t)op | (square ? 4u : 0u) | (uint64_t)fmt << 8;
+}
+
+// A pipeline premake() made, now asked for: kept (premade_ forgets it; the
+// keys list it as this build's).
+void Player::premade_taken(uint32_t kind, uint32_t id, uint64_t key)
+{
+    auto it = premade_.find({ kind, id, key });
+    if (it == premade_.end()) return;
+    keys_.push_back(it->second);
+    premade_.erase(it);
+}
+
 VkPipeline Player::pipeline(uint32_t id, bool with_depth, uint32_t ms_key, bool instanced, VkFormat depth_fmt)
 {
     Pipe& P = pipes_[id];
     if (depth_fmt == VK_FORMAT_UNDEFINED) depth_fmt = g.depth_format;
-    const bool stencil = with_depth && has_stencil(depth_fmt);
-    const uint64_t pkey = (uint64_t)ms_key << 1 | (with_depth ? 1u : 0u) | (instanced ? 1ull << 40 : 0u) |
-                          (depth_fmt != g.depth_format ? 1ull << 41 : 0u);
+    const uint64_t pkey = pipe_key(with_depth, ms_key, instanced, depth_fmt);
     auto have = P.p.find(pkey);
-    if (have != P.p.end()) return have->second;
+    if (have != P.p.end()) { premade_taken(0, id, pkey); return have->second; }
+    const size_t p0 = mem_on_ ? fury_private_bytes() : 0;
+    const auto tp0 = time_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    const VkPipeline p = make_pipeline(P, id, with_depth, ms_key, instanced, depth_fmt);
+    if (time_on_) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        time_pipe_ms_ += ms; time_pipes_++;
+        char b[48]; snprintf(b, sizeof b, " %u:%.1f", id, ms);
+        time_pipe_list_ += b;
+    }
+    if (mem_on_) {
+        mem_priv_pipes_ += (long long)fury_private_bytes() - (long long)p0;
+        MemPipe m; m.id = id; m.draw = mem_draw_; m.key = pkey; m.spirv = 4 * (P.vs.size() + P.ps.size());
+        mem_pipes_.push_back(m);
+    }
+    PipeKey k; k.kind = 0; k.id = id; k.ms_key = ms_key; k.with_depth = with_depth; k.instanced = instanced; k.fmt = depth_fmt;
+    keys_.push_back(k);
+    P.p[pkey] = p;
+    return p;
+}
+
+// The pipeline itself (pipeline()'s, premake()'s): reads only P and g, so
+// premake's threads may call it at once (the pipeline cache is internally
+// synchronised; vkCreate* are free-threaded).
+VkPipeline Player::make_pipeline(const Pipe& P, uint32_t id, bool with_depth, uint32_t ms_key, bool instanced,
+                                 VkFormat depth_fmt) const
+{
+    const bool stencil = with_depth && has_stencil(depth_fmt);
     rec_pipeline r; memcpy(&r, P.rec, sizeof r);
     const uint32_t* rs = r.rs;
 
@@ -764,8 +886,8 @@ VkPipeline Player::pipeline(uint32_t id, bool with_depth, uint32_t ms_key, bool 
     ms.alphaToCoverageEnable = (ms_key >> 4) & 1u ? VK_TRUE : VK_FALSE;
     ms.alphaToOneEnable = ((ms_key >> 8) & 1u) && g.alpha_to_one ? VK_TRUE : VK_FALSE;
     if (((ms_key >> 8) & 1u) && !g.alpha_to_one) {
-        static bool said;
-        if (!said) { said = true; fprintf(stderr, "player: the device has no alphaToOne; alpha to one is ignored\n"); }
+        static std::atomic<bool> said{ false };   // premake's threads
+        if (!said.exchange(true)) fprintf(stderr, "player: the device has no alphaToOne; alpha to one is ignored\n");
     }
     auto face = [&](uint32_t func, uint32_t fail, uint32_t zfail, uint32_t zpass) {
         VkStencilOpState s{};
@@ -829,17 +951,10 @@ VkPipeline Player::pipeline(uint32_t id, bool with_depth, uint32_t ms_key, bool 
     gp.pViewportState = &vps; gp.pRasterizationState = &ras; gp.pMultisampleState = &ms;
     gp.pDepthStencilState = &ds; gp.pColorBlendState = &cb; gp.pDynamicState = &dy; gp.layout = layout_;
     VkPipeline p = VK_NULL_HANDLE;
-    const size_t p0 = mem_on_ ? fury_private_bytes() : 0;
-    if (vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &gp, nullptr, &p) != VK_SUCCESS)
+    if (vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &gp, nullptr, &p) != VK_SUCCESS)
         fprintf(stderr, "player: pipeline %u failed\n", id);
     vkDestroyShaderModule(g.device, mod[0], nullptr);
     vkDestroyShaderModule(g.device, mod[1], nullptr);
-    if (mem_on_) {
-        mem_priv_pipes_ += (long long)fury_private_bytes() - (long long)p0;
-        MemPipe m; m.id = id; m.draw = mem_draw_; m.key = pkey; m.spirv = 4 * (P.vs.size() + P.ps.size());
-        mem_pipes_.push_back(m);
-    }
-    P.p[pkey] = p;
     return p;
 }
 
@@ -851,19 +966,43 @@ VkPipeline Player::pipeline(uint32_t id, bool with_depth, uint32_t ms_key, bool 
 
 VkPipeline Player::ms_pipeline(uint32_t op, bool square, VkFormat fmt)
 {
-    const uint64_t key = (uint64_t)op | (square ? 4u : 0u) | (uint64_t)fmt << 8;
+    const uint64_t key = ms_pipe_key(op, square, fmt);
     auto have = ms_pipes_.find(key);
-    if (have != ms_pipes_.end()) return have->second;
+    if (have != ms_pipes_.end()) { premade_taken(1, 0, key); return have->second; }
     auto pit = pipes_.find(REC_MS_PROGRAM + op * 2u + (square ? 1u : 0u));
     if (pit == pipes_.end()) {
         fprintf(stderr, "player: frame.spv has no antialiasing programs\n");
         return ms_pipes_[key] = VK_NULL_HANDLE;
     }
+    const size_t p0 = mem_on_ ? fury_private_bytes() : 0;
+    const auto tp0 = time_on_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+    const VkPipeline p = make_ms_pipeline(pit->second, op, square, fmt);
+    if (time_on_) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        time_pipe_ms_ += ms; time_pipes_++;
+        char b[48]; snprintf(b, sizeof b, " ms%u:%.1f", op, ms);
+        time_pipe_list_ += b;
+    }
+    if (mem_on_) {
+        mem_priv_pipes_ += (long long)fury_private_bytes() - (long long)p0;
+        MemPipe m; m.id = REC_MS_PROGRAM + op * 2u + (square ? 1u : 0u); m.draw = mem_draw_; m.key = key; m.ms = true;
+        m.spirv = 4 * (pit->second.vs.size() + pit->second.ps.size());
+        mem_pipes_.push_back(m);
+    }
+    PipeKey k; k.kind = 1; k.id = op; k.square = square; k.fmt = fmt;
+    keys_.push_back(k);
+    return ms_pipes_[key] = p;
+}
+
+// An antialiasing conversion's pipeline (ms_pipeline's, premake's; as make_pipeline).
+VkPipeline Player::make_ms_pipeline(const Pipe& prog, uint32_t op, bool square, VkFormat fmt) const
+{
+    // prog: the program pair (REC_MS_PROGRAM + op * 2 + square)
     const bool to_twin = op == REC_MS_CUNRES || op == REC_MS_DUNRES;
     const bool depth = op == REC_MS_DRES || op == REC_MS_DUNRES;
     VkShaderModule mod[2];
     for (int s = 0; s < 2; s++) {
-        const std::vector<uint32_t>& code = s ? pit->second.ps : pit->second.vs;
+        const std::vector<uint32_t>& code = s ? prog.ps : prog.vs;
         VkShaderModuleCreateInfo ci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
         ci.codeSize = code.size() * 4; ci.pCode = code.data();
         vkCreateShaderModule(g.device, &ci, nullptr, &mod[s]);
@@ -902,18 +1041,92 @@ VkPipeline Player::ms_pipeline(uint32_t op, bool square, VkFormat fmt)
     gp.pViewportState = &vps; gp.pRasterizationState = &ras; gp.pMultisampleState = &ms;
     gp.pDepthStencilState = &ds; gp.pColorBlendState = &cb; gp.pDynamicState = &dy; gp.layout = layout_;
     VkPipeline p = VK_NULL_HANDLE;
-    const size_t p0 = mem_on_ ? fury_private_bytes() : 0;
-    if (vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &gp, nullptr, &p) != VK_SUCCESS)
+    if (vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &gp, nullptr, &p) != VK_SUCCESS)
         fprintf(stderr, "player: antialiasing conversion %u failed\n", op);
     vkDestroyShaderModule(g.device, mod[0], nullptr);
     vkDestroyShaderModule(g.device, mod[1], nullptr);
-    if (mem_on_) {
-        mem_priv_pipes_ += (long long)fury_private_bytes() - (long long)p0;
-        MemPipe m; m.id = REC_MS_PROGRAM + op * 2u + (square ? 1u : 0u); m.draw = mem_draw_; m.key = key; m.ms = true;
-        m.spirv = 4 * (pit->second.vs.size() + pit->second.ps.size());
-        mem_pipes_.push_back(m);
+    return p;
+}
+
+// ---- premake: pipelines made on several threads before build ----------------
+
+// The jobs are filtered and ordered here; the threads start and premake
+// returns: the caller goes on (the clouds, the scene's layout) while they run.
+// They read only the Pipe entries named (made by load, not changed before
+// prepare) and g, layout_; premake_join, at prepare's start (or the
+// destructor), waits for them and enters the pipelines in the maps.
+bool Player::premake(const std::vector<PipeKey>& keys, unsigned threads)
+{
+    premake_join();
+    std::vector<PremakeJob>& jobs = pm_jobs_;
+    jobs.clear();
+    std::set<std::tuple<uint32_t, uint32_t, uint64_t>> seen;
+    for (const PipeKey& k : keys) {
+        if (k.kind == 0) {
+            auto it = pipes_.find(k.id);
+            if (it == pipes_.end() || !it->second.rec || it->second.vs.empty() || it->second.ps.empty()) continue;   // not this record's
+            const uint64_t pk = pipe_key(k.with_depth, k.ms_key, k.instanced, (VkFormat)k.fmt);
+            if (it->second.p.count(pk) || !seen.insert({ 0u, k.id, pk }).second) continue;
+            jobs.push_back({ k, &it->second, pk, VK_NULL_HANDLE });
+        } else {
+            auto it = pipes_.find(REC_MS_PROGRAM + k.id * 2u + (k.square ? 1u : 0u));
+            if (it == pipes_.end()) continue;
+            const uint64_t mk = ms_pipe_key(k.id, k.square, (VkFormat)k.fmt);
+            if (ms_pipes_.count(mk) || !seen.insert({ 1u, 0u, mk }).second) continue;
+            jobs.push_back({ k, &it->second, mk, VK_NULL_HANDLE });
+        }
     }
-    return ms_pipes_[key] = p;
+    if (jobs.empty()) return false;
+    // The largest programs first (the instanced particle programs take the
+    // longest to compile): the last thread to finish then holds the least.
+    std::stable_sort(jobs.begin(), jobs.end(), [](const PremakeJob& a, const PremakeJob& b) {
+        return a.prog->vs.size() + a.prog->ps.size() > b.prog->vs.size() + b.prog->ps.size();
+    });
+    pm_next_ = 0;
+    auto work = [this]() {
+        for (size_t i; (i = pm_next_.fetch_add(1)) < pm_jobs_.size();) {
+            PremakeJob& j = pm_jobs_[i];
+            j.p = j.k.kind == 0 ? make_pipeline(*j.prog, j.k.id, j.k.with_depth, j.k.ms_key, j.k.instanced, (VkFormat)j.k.fmt)
+                                : make_ms_pipeline(*j.prog, j.k.id, j.k.square, (VkFormat)j.k.fmt);
+        }
+    };
+    const size_t n = std::min<size_t>(jobs.size(), std::max(1u, threads));
+    for (size_t t = 0; t < n; t++) pm_pool_.emplace_back(work);
+    return true;
+}
+
+void Player::premake_join()
+{
+    if (pm_pool_.empty()) return;
+    for (std::thread& t : pm_pool_) t.join();
+    pm_pool_.clear();
+    for (PremakeJob& j : pm_jobs_) {
+        if (j.k.kind == 0) pipes_[j.k.id].p[j.key] = j.p;
+        else ms_pipes_[j.key] = j.p;
+        premade_[{ j.k.kind, j.k.kind == 0 ? j.k.id : 0u, j.key }] = j.k;
+    }
+    premade_n_ = (uint32_t)pm_jobs_.size();
+    pm_jobs_.clear();
+}
+
+// After build: the premade pipelines it never asked for go (the keys were
+// another build's), so that the player holds what build alone would make.
+void Player::premade_drop()
+{
+    premade_left_ = (uint32_t)premade_.size();
+    for (const auto& kv : premade_) {
+        const uint32_t kind = std::get<0>(kv.first), id = std::get<1>(kv.first);
+        const uint64_t key = std::get<2>(kv.first);
+        if (kind == 0) {
+            auto& m = pipes_[id].p;
+            auto it = m.find(key);
+            if (it != m.end()) { if (it->second) vkDestroyPipeline(g.device, it->second, nullptr); m.erase(it); }
+        } else {
+            auto it = ms_pipes_.find(key);
+            if (it != ms_pipes_.end()) { if (it->second) vkDestroyPipeline(g.device, it->second, nullptr); ms_pipes_.erase(it); }
+        }
+    }
+    premade_.clear();
 }
 
 void Player::ms_run(uint32_t op, Obj& o)
@@ -936,7 +1149,13 @@ void Player::ms_run(uint32_t op, Obj& o)
     vkUpdateDescriptorSets(g.device, 1, &wr, 0, nullptr);
     VkRenderingAttachmentInfo ca{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     ca.imageView = dst.view; ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    // A colour conversion overwrites every sample of dst (a full-image
+    // triangle, no blend, mask RGBA, the program a plain Load with no discard;
+    // to the twin shaded per sample): its old contents are never read, so not
+    // loaded (on a tiler: no load of the whole image into tile memory). Depth
+    // keeps LOAD.
+    ca.loadOp = depth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo ri{ VK_STRUCTURE_TYPE_RENDERING_INFO };
     ri.renderArea = { { 0, 0 }, { dst.w, dst.h } };
     ri.layerCount = 1; ri.colorAttachmentCount = depth ? 0 : 1; ri.pColorAttachments = &ca;
@@ -957,6 +1176,229 @@ void Player::ms_run(uint32_t op, Obj& o)
 
 void Player::ms_to_grid(Obj* o) { if (o && o->ms.img && o->ms_state == MS_TWIN) ms_run(REC_MS_CRES, *o); }
 void Player::ms_to_twin(Obj* o) { if (o && o->ms.img && o->ms_state == MS_GRID) ms_run(REC_MS_CUNRES, *o); }
+
+// ---- dont_care_loads()' geometry ---------------------------------------------
+// The position of a recorded vertex program (its HLSL, which rec_spirv compiles
+// into the .spv): the straight-line statements the translator writes,
+//   { float4 _v = (float4)(EXPR); DST[i].MASK = _v.SWZ; }
+// up to "VSOutput Out;", of which those writing o[0] (the position) or r[]
+// must have EXPR one of
+//   (K[n]).ssss   ((K[n]).ssss)   vp_mul(A, B)+C   (A, B, C of those forms)
+// K = v (the attribute), vp_c (a constant), r; then Out.pos = o[0].xyz *
+// c[512].xyz + o[0].w * c[513].xyz, w = o[0].w. Anything else: not read.
+
+namespace {
+struct VpOperand { char kind = 0; int idx = 0; int sw[4] = {}; };
+struct VpStmt { bool pos = false; int idx = 0; bool mul = false; VpOperand a, b, c; std::string mask, swz; };
+
+int vp_comp(char c) { return c == 'x' ? 0 : c == 'y' ? 1 : c == 'z' ? 2 : c == 'w' ? 3 : -1; }
+
+bool vp_operand(std::string s, VpOperand& o)
+{
+    if (s.size() > 2 && s[0] == '(' && s[1] == '(' && s.back() == ')') s = s.substr(1, s.size() - 2);
+    const size_t lb = s.find('['), rb = s.find(']');
+    if (s.empty() || s[0] != '(' || lb == std::string::npos || rb == std::string::npos || rb < lb + 2) return false;
+    const std::string k = s.substr(1, lb - 1);
+    o.kind = k == "v" ? 'v' : k == "vp_c" ? 'c' : k == "r" ? 'r' : 0;
+    if (!o.kind) return false;
+    o.idx = 0;
+    for (size_t i = lb + 1; i < rb; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        o.idx = o.idx * 10 + (s[i] - '0');
+    }
+    if (s.compare(rb, 3, "]).") != 0 || s.size() != rb + 7) return false;
+    for (int i = 0; i < 4; i++)
+        if ((o.sw[i] = vp_comp(s[rb + 3 + i])) < 0) return false;
+    return (o.kind != 'v' || o.idx < 16) && (o.kind != 'c' || o.idx < 514) && (o.kind != 'r' || o.idx < 32);
+}
+
+// The matching ')' of the '(' at s[at], or npos.
+size_t vp_close(const std::string& s, size_t at)
+{
+    int depth = 0;
+    for (size_t i = at; i < s.size(); i++) {
+        if (s[i] == '(') depth++;
+        else if (s[i] == ')' && --depth == 0) return i;
+    }
+    return std::string::npos;
+}
+
+bool vp_expr(const std::string& e, VpStmt& st)
+{
+    if (e.compare(0, 7, "vp_mul(") == 0) {
+        const size_t close = vp_close(e, 6);
+        if (close == std::string::npos || e.compare(close, 2, ")+") != 0) return false;
+        size_t comma = std::string::npos;
+        int depth = 0;
+        for (size_t i = 7; i < close; i++) {
+            if (e[i] == '(') depth++;
+            else if (e[i] == ')') depth--;
+            else if (e[i] == ',' && depth == 0) { comma = i; break; }
+        }
+        if (comma == std::string::npos) return false;
+        st.mul = true;
+        return vp_operand(e.substr(7, comma - 7), st.a) && vp_operand(e.substr(comma + 1, close - comma - 1), st.b) &&
+               vp_operand(e.substr(close + 2), st.c);
+    }
+    st.mul = false;
+    return vp_operand(e, st.a);
+}
+
+// The statements writing o[0] or r[] of `hlsl`, in order; false when the program
+// is not of the form above.
+bool vp_position_program(const std::string& hlsl, std::vector<VpStmt>& out, std::string& why)
+{
+    const std::string head = "cc[1] = (float4)0;", tail = "VSOutput Out;";
+    size_t at = hlsl.find(head);
+    const size_t end = at == std::string::npos ? at : hlsl.find(tail, at);
+    if (end == std::string::npos) { why = "vertex program: no statement block"; return false; }
+    if (hlsl.find("float4 _p = o[0];", end) == std::string::npos ||
+        hlsl.find("Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);", end) == std::string::npos) {
+        why = "vertex program: another position output";
+        return false;
+    }
+    at += head.size();
+    auto ws = [&] { while (at < end && (hlsl[at] == ' ' || hlsl[at] == '\n' || hlsl[at] == '\r' || hlsl[at] == '\t')) at++; };
+    auto lit = [&](const char* s) { const size_t n = strlen(s); if (hlsl.compare(at, n, s) != 0) return false; at += n; return true; };
+    for (;;) {
+        ws();
+        if (at >= end) break;
+        const size_t open = at + strlen("{ float4 _v = (float4)");
+        if (!lit("{ float4 _v = (float4)(")) { why = "vertex program: a statement of another form"; return false; }
+        const size_t close = vp_close(hlsl, open);
+        if (close == std::string::npos || close > end) { why = "vertex program: unbalanced"; return false; }
+        const std::string expr = hlsl.substr(open + 1, close - open - 1);
+        at = close + 1;
+        if (!lit(";")) { why = "vertex program: a statement of another form"; return false; }
+        ws();
+        VpStmt st;
+        const bool o = hlsl.compare(at, 2, "o[") == 0, r = hlsl.compare(at, 2, "r[") == 0;
+        if (!o && !r) { why = "vertex program: a destination other than o[] or r[]"; return false; }
+        at += 2;
+        int idx = 0, digits = 0;
+        while (at < end && hlsl[at] >= '0' && hlsl[at] <= '9') { idx = idx * 10 + (hlsl[at++] - '0'); digits++; }
+        if (!digits || !lit("].")) { why = "vertex program: a destination of another form"; return false; }
+        while (at < end && vp_comp(hlsl[at]) >= 0) st.mask += hlsl[at++];
+        if (!lit(" = _v.")) { why = "vertex program: a destination of another form"; return false; }
+        while (at < end && vp_comp(hlsl[at]) >= 0) st.swz += hlsl[at++];
+        if (!lit(";")) { why = "vertex program: a destination of another form"; return false; }
+        ws();
+        if (!lit("}")) { why = "vertex program: a statement of another form"; return false; }
+        if (st.mask.empty() || st.mask.size() != st.swz.size()) { why = "vertex program: a write mask of another form"; return false; }
+        if (o && idx != 0) continue;   // an output other than the position
+        if (r && idx >= 32) { why = "vertex program: r[" + std::to_string(idx) + "]"; return false; }
+        st.pos = o; st.idx = idx;
+        if (!vp_expr(expr, st)) { why = std::string("vertex program: ") + (o ? "o[0]" : "r[]") + " = " + expr.substr(0, 60) + ": not read"; return false; }
+        out.push_back(st);
+    }
+    return true;
+}
+}   // namespace
+
+bool Player::overwrite_full(uint32_t pipe, const uint8_t* verts, uint32_t nv, uint32_t stride, uint32_t ni,
+                            const uint8_t* vs, uint32_t vs_n, const VkViewport& vp, uint32_t rw, uint32_t rh,
+                            std::string& why) const
+{
+    auto P = pipes_.find(pipe);
+    if (P == pipes_.end() || !P->second.rec) { why = "no pipeline record"; return false; }
+    rec_pipeline r; memcpy(&r, P->second.rec, sizeof r);
+    const std::string hlsl((const char*)P->second.rec + sizeof r, r.vs_bytes ? r.vs_bytes - 1 : 0);
+    std::vector<VpStmt> prog;
+    if (!vp_position_program(hlsl, prog, why)) return false;
+    if (!vs || vs_n < 514 * 16) { why = "no viewport transform in the vertex constants"; return false; }
+    if (ni != 6 || nv < 4 || stride < 16 || stride % 4) { why = std::to_string(nv) + " vertices, " + std::to_string(ni) + " indices: not one quad"; return false; }
+    if (!(vp.width > 0.0f && vp.height > 0.0f)) { why = "a flipped or empty viewport"; return false; }
+    // v[k] is attribute k where the program reads it (v[k]=input.ak;), else (0, 0, 0, 1).
+    int slot_of[16];
+    for (int k = 0; k < 16; k++) {
+        slot_of[k] = -1;
+        if (hlsl.find("v[" + std::to_string(k) + "]=input.a" + std::to_string(k) + ";") == std::string::npos) continue;
+        for (uint32_t s = 0; s < r.layout_count && s < 16; s++) if (r.layout_attrs[s] == (uint8_t)k) slot_of[k] = (int)s;
+        if (slot_of[k] < 0 || (uint32_t)slot_of[k] * 16 + 16 > stride) { why = "attribute " + std::to_string(k) + " not in the layout"; return false; }
+    }
+    const float(*c)[4] = (const float(*)[4])vs;
+    const uint32_t* idx = (const uint32_t*)(verts + (size_t)nv * stride);
+    double wx[6], wy[6];
+    for (int i = 0; i < 6; i++) {
+        const uint32_t k = idx[i];
+        if (k >= nv) { why = "an index past the vertices"; return false; }
+        float v[16][4], R[32][4] = {}, o0[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        for (int a = 0; a < 16; a++) {
+            v[a][0] = v[a][1] = v[a][2] = 0.0f; v[a][3] = 1.0f;
+            if (slot_of[a] >= 0) memcpy(v[a], verts + (size_t)k * stride + slot_of[a] * 16, 16);
+        }
+        auto get = [&](const VpOperand& op, float out[4]) {
+            const float* src = op.kind == 'v' ? v[op.idx] : op.kind == 'c' ? c[op.idx] : R[op.idx];
+            for (int j = 0; j < 4; j++) out[j] = src[op.sw[j]];
+        };
+        for (const VpStmt& st : prog) {
+            float val[4], b[4], d[4];
+            get(st.a, val);
+            if (st.mul) {
+                get(st.b, b); get(st.c, d);
+                for (int j = 0; j < 4; j++) {
+                    const float m = (val[j] == 0.0f || b[j] == 0.0f) ? 0.0f : val[j] * b[j];   // vp_mul1
+                    val[j] = m + d[j];
+                }
+            }
+            float* dst = st.pos ? o0 : R[st.idx];
+            for (size_t j = 0; j < st.mask.size(); j++) dst[vp_comp(st.mask[j])] = val[vp_comp(st.swz[j])];
+        }
+        const float w = o0[3];
+        float X[3];
+        for (int j = 0; j < 3; j++) X[j] = o0[j] * c[512][j] + w * c[513][j];
+        if (!(w > 0.0f) || !(X[2] >= 0.0f && X[2] <= w) || !std::isfinite(X[0]) || !std::isfinite(X[1])) {
+            why = "vertex " + std::to_string(k) + " outside the depth range or w <= 0";
+            return false;
+        }
+        wx[i] = vp.x + ((double)X[0] / w + 1.0) * vp.width * 0.5;
+        wy[i] = vp.y + ((double)X[1] / w + 1.0) * vp.height * 0.5;
+    }
+    // Two triangles on one axis-aligned rectangle: four corners, each triangle
+    // three of them, sharing a diagonal.
+    double xs[2], ys[2];
+    int nx = 0, ny = 0;
+    for (int i = 0; i < 6; i++) {
+        bool seen = false;
+        for (int j = 0; j < nx; j++) seen |= xs[j] == wx[i];
+        if (!seen) { if (nx == 2) { why = "not an axis-aligned rectangle"; return false; } xs[nx++] = wx[i]; }
+        seen = false;
+        for (int j = 0; j < ny; j++) seen |= ys[j] == wy[i];
+        if (!seen) { if (ny == 2) { why = "not an axis-aligned rectangle"; return false; } ys[ny++] = wy[i]; }
+    }
+    if (nx != 2 || ny != 2) { why = "a degenerate quad"; return false; }
+    auto corner = [&](int i) { return (wx[i] == xs[1] ? 1 : 0) | (wy[i] == ys[1] ? 2 : 0); };
+    int t0 = 0, t1 = 0;
+    for (int i = 0; i < 3; i++) { t0 |= 1 << corner(i); t1 |= 1 << corner(3 + i); }
+    auto bits = [](int m) { int n = 0; for (; m; m &= m - 1) n++; return n; };
+    const int shared = t0 & t1;
+    if (bits(t0) != 3 || bits(t1) != 3 || (t0 | t1) != 0xF || !(shared == 0x9 || shared == 0x6)) {
+        why = "the two triangles do not tile a rectangle";
+        return false;
+    }
+    if (r.rs[RS_CULL]) {   // as pipeline() maps it: CULL_FACE 0x0404 / 0x0408 front, else back
+        const bool cull_front = r.rs[RS_CULL_FACE] == 0x0404u || r.rs[RS_CULL_FACE] == 0x0408u;
+        const bool ccw = r.rs[RS_FRONT_FACE] == 0x0901u;
+        for (int t = 0; t < 2; t++) {
+            const int a = 3 * t, b = a + 1, e = a + 2;
+            // Vulkan's a = -1/2 sum(x_i y_i+1 - x_i+1 y_i), front-facing when positive under CCW
+            const double area = -0.5 * ((wx[a] * wy[b] - wx[b] * wy[a]) + (wx[b] * wy[e] - wx[e] * wy[b]) + (wx[e] * wy[a] - wx[a] * wy[e]));
+            const bool front = (area > 0.0) == ccw;
+            if (front == cull_front) { why = "a triangle culled"; return false; }
+        }
+    }
+    // Every sample lies at least 1/8 pixel inside the area (the 4x pattern's
+    // nearest); 1/64 covers the vertex program's rounding and subpixel snapping.
+    const double m = 1.0 / 64.0;
+    const double x0 = std::min(xs[0], xs[1]), x1 = std::max(xs[0], xs[1]), y0 = std::min(ys[0], ys[1]), y1 = std::max(ys[0], ys[1]);
+    if (x0 > m || y0 > m || x1 < rw - m || y1 < rh - m) {
+        char b[160];
+        snprintf(b, sizeof b, "the quad (%g, %g)-(%g, %g) does not cover %ux%u", x0, y0, x1, y1, rw, rh);
+        why = b;
+        return false;
+    }
+    return true;
+}
 
 // Colour or depth target `o` (at its sample grid) gets a twin of sx x sy
 // samples; on creation the grid holds the contents.
@@ -1021,66 +1463,92 @@ bool Player::replay(uint32_t last_draw, const std::string& dump_inputs, const st
     return build(last_draw, false, dump_inputs, dump_final, err);
 }
 
+// The first REC_BIND_TARGETS (unit < 0) or REC_BIND_TEXTURES under a draw's
+// marker, wherever in the record. One walk answers every draw (bound_): a
+// walk per call made the scene's layout checks quadratic in the record.
 uint32_t Player::bound(uint32_t draw, int unit) const
 {
-    uint32_t at = 0;
-    for (size_t o = 8; o + 8 <= rec_.size();) {
-        uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
-        const uint8_t* p = &rec_[o + 8];
-        o += 8 + bytes;
-        if (op == REC_MARK) { memcpy(&at, p, 4); continue; }
-        if (at != draw) continue;
-        if (unit < 0 && op == REC_BIND_TARGETS) {
-            uint32_t n, t; memcpy(&n, p, 4); memcpy(&t, p + 8, 4);
-            return n ? t : 0;
-        }
-        if (unit >= 0 && unit < 16 && op == REC_BIND_TEXTURES) {
-            rec_textures tx; memcpy(&tx, p, sizeof tx);
-            return (tx.mask >> unit & 1) ? tx.unit[unit].handle : 0;
+    if (!bound_made_) {
+        bound_made_ = true;
+        bound_.clear();
+        uint32_t at = 0;
+        for (size_t o = 8; o + 8 <= rec_.size();) {
+            uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
+            const uint8_t* p = &rec_[o + 8];
+            o += 8 + bytes;
+            if (op == REC_MARK) { memcpy(&at, p, 4); continue; }
+            if (op == REC_BIND_TARGETS) {
+                Bound& b = bound_[at];
+                if (!b.has_target) { uint32_t n, t; memcpy(&n, p, 4); memcpy(&t, p + 8, 4); b.target = n ? t : 0; b.has_target = true; }
+            }
+            if (op == REC_BIND_TEXTURES) {
+                Bound& b = bound_[at];
+                if (!b.has_tex) {
+                    rec_textures tx; memcpy(&tx, p, sizeof tx);
+                    b.mask = tx.mask;
+                    for (int u = 0; u < 16; u++) b.handle[u] = tx.unit[u].handle;
+                    b.has_tex = true;
+                }
+            }
         }
     }
+    auto it = bound_.find(draw);
+    if (it == bound_.end()) return 0;
+    const Bound& b = it->second;
+    if (unit < 0) return b.has_target ? b.target : 0;
+    if (unit < 16 && b.has_tex) return (b.mask >> unit & 1) ? b.handle[unit] : 0;
     return 0;
 }
 
+// The first REC_DRAW under a draw's marker, with the state the walk has there.
+// One walk answers every draw (info_): the walk per call it replaces made the
+// scene's layout reading (~1000 calls) quadratic in the record.
 Player::DrawInfo Player::draw_info(uint32_t draw) const
 {
-    struct Size { uint32_t w, h, mips; };
-    std::unordered_map<uint32_t, Size> size;
-    std::unordered_map<uint32_t, uint32_t> owner;   // views, sRGB views, snapshots -> what they show
-    auto image = [&](uint32_t h) { for (int i = 0; i < 8 && owner.count(h); i++) h = owner.at(h); return h; };
-    DrawInfo d;
-    uint32_t at = 0, target = 0, pipe = 0;
-    rec_textures tx{};
-    for (size_t o = 8; o + 8 <= rec_.size();) {
-        uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
-        const uint8_t* p = &rec_[o + 8];
-        const uint32_t* w = (const uint32_t*)p;
-        o += 8 + bytes;
-        switch (op) {
-        case REC_TEXTURE_CREATE: size[w[0]] = { w[2], w[3], w[4] ? w[4] : 1 }; break;
-        case REC_TARGET_CREATE: size[w[0]] = { w[2], w[3], 1 }; break;
-        case REC_SURFACE_VIEW: case REC_SRGB_VIEW: case REC_COLOR_SNAPSHOT: owner[w[0]] = w[1]; break;
-        case REC_MARK: at = w[0]; break;
-        case REC_BIND_TARGETS: target = w[0] ? w[2] : 0; break;
-        case REC_BIND_PIPELINE: pipe = w[0]; break;
-        case REC_BIND_TEXTURES: memcpy(&tx, p, sizeof tx); break;
-        case REC_DRAW:
-            if (at != draw) break;
-            d.nverts = w[1]; d.stride = w[2];
-            if (auto it = pipes_.find(pipe); it != pipes_.end() && it->second.rec) {
-                rec_pipeline r; memcpy(&r, it->second.rec, sizeof r);
-                d.blend = r.rs[RS_BLEND];
+    if (!info_made_) {
+        info_made_ = true;
+        info_.clear();
+        struct Size { uint32_t w, h, mips; };
+        std::unordered_map<uint32_t, Size> size;
+        std::unordered_map<uint32_t, uint32_t> owner;   // views, sRGB views, snapshots -> what they show
+        auto image = [&](uint32_t h) { for (int i = 0; i < 8 && owner.count(h); i++) h = owner.at(h); return h; };
+        uint32_t at = 0, target = 0, pipe = 0;
+        rec_textures tx{};
+        for (size_t o = 8; o + 8 <= rec_.size();) {
+            uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
+            const uint8_t* p = &rec_[o + 8];
+            const uint32_t* w = (const uint32_t*)p;
+            o += 8 + bytes;
+            switch (op) {
+            case REC_TEXTURE_CREATE: size[w[0]] = { w[2], w[3], w[4] ? w[4] : 1 }; break;
+            case REC_TARGET_CREATE: size[w[0]] = { w[2], w[3], 1 }; break;
+            case REC_SURFACE_VIEW: case REC_SRGB_VIEW: case REC_COLOR_SNAPSHOT: owner[w[0]] = w[1]; break;
+            case REC_MARK: at = w[0]; break;
+            case REC_BIND_TARGETS: target = w[0] ? w[2] : 0; break;
+            case REC_BIND_PIPELINE: pipe = w[0]; break;
+            case REC_BIND_TEXTURES: memcpy(&tx, p, sizeof tx); break;
+            case REC_DRAW: {
+                if (info_.count(at)) break;   // the first draw under the marker answers
+                DrawInfo d;
+                d.nverts = w[1]; d.stride = w[2];
+                if (auto it = pipes_.find(pipe); it != pipes_.end() && it->second.rec) {
+                    rec_pipeline r; memcpy(&r, it->second.rec, sizeof r);
+                    d.blend = r.rs[RS_BLEND];
+                }
+                if (auto it = size.find(image(target)); it != size.end()) { d.target_w = it->second.w; d.target_h = it->second.h; }
+                if (tx.mask & 1) {
+                    d.tex = image(tx.unit[0].handle);
+                    if (auto it = size.find(d.tex); it != size.end()) { d.tex_w = it->second.w; d.tex_h = it->second.h; d.tex_mips = it->second.mips; }
+                }
+                info_[at] = d;
+                break;
             }
-            if (auto it = size.find(image(target)); it != size.end()) { d.target_w = it->second.w; d.target_h = it->second.h; }
-            if (tx.mask & 1) {
-                d.tex = image(tx.unit[0].handle);
-                if (auto it = size.find(d.tex); it != size.end()) { d.tex_w = it->second.w; d.tex_h = it->second.h; d.tex_mips = it->second.mips; }
+            default: break;
             }
-            return d;
-        default: break;
         }
     }
-    return d;
+    auto it = info_.find(draw);
+    return it != info_.end() ? it->second : DrawInfo();
 }
 
 bool Player::recorded_ps(uint32_t draw, uint32_t reg, float out[4]) const
@@ -1364,6 +1832,8 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
     const VkDeviceSize ua = g.props.limits.minUniformBufferOffsetAlignment;
     draw = 0;
     uint32_t vs_n = 0, ps_n = 0;
+    std::vector<uint32_t> pf_sorted = pf;   // membership only (binary search; was a scan per record op)
+    std::sort(pf_sorted.begin(), pf_sorted.end());
     for (size_t o = 8; o + 8 <= rec_.size();) {
         uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
         const uint32_t* w = (const uint32_t*)&rec_[o + 8];
@@ -1371,7 +1841,7 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
         if (op == REC_VS_CONST) vs_n = bytes;
         if (op == REC_PS_CONST) ps_n = bytes;
         const bool variant = draw >= REC_VARIANT_MARK;
-        const bool kept = std::find(pf.begin(), pf.end(), draw) != pf.end();
+        const bool kept = op == REC_DRAW && std::binary_search(pf_sorted.begin(), pf_sorted.end(), draw);
         if (op == REC_DRAW && (variant ? kept : draw <= last_draw)) {
             VkDeviceSize n = vs_n + ps_n + 2 * ua;
             if (draw != inst_draw_ && !variant) n += (VkDeviceSize)w[1] * w[2] + 16 + (VkDeviceSize)w[3] * 4 + 4;   // instanced, variants: no vertices
@@ -1379,6 +1849,7 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
         }
         o += 8 + bytes;
     }
+    if (time_on_) time_stage("player: prepare: data sized");
     // The instanced draw's resident data: corners and indices (inst_head_,
     // written by build), then every source; copied in below, through ring_.
     if (inst_draw_) {
@@ -1407,6 +1878,7 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
     mem_what_ = "dyn: per-frame draws' data (host)";
     if (!made2 || (dyn_need && !make_buffer(dyn_, dyn_need, use))) { err = "static buffer"; return false; }
     if (mem_on_) fury_mem_stage("player: instance, static, stage, dyn buffers");
+    if (time_on_) time_stage("player: prepare: instance, static, stage, dyn buffers made");
     VkCommandPoolCreateInfo pci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pci.queueFamilyIndex = g.family;
     vkCreateCommandPool(g.device, &pci, nullptr, &frame_pool_);
@@ -1442,9 +1914,17 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
     }
     inst_vars_.clear(); inst_var_ = 0;
     if (mem_on_) mem_cmds_ = (uint32_t)(cbs.size() + bcbs.size());
+    // premake()'s threads (if any) end here, before build asks for pipelines;
+    // nothing above touches pipes_ or ms_pipes_.
+    if (!pm_pool_.empty()) {
+        premake_join();
+        if (time_on_) time_stage("player: prepare: the pipelines made ahead joined");
+    }
     bool ok = build(last_draw, true, std::string(), std::string(), err, pf);
+    premade_drop();
     if (ok && (stage_.used > stage_.size || dyn_.used > dyn_.size)) { err = "the static or per-frame buffer was sized short"; ok = false; }
     if (mem_on_) fury_mem_stage("player: build (images, pipelines, sets, commands)");
+    if (time_on_) time_stage("player: prepare: build (images, pipelines, sets, commands recorded)");
     if (ok && inst_draw_ && !inst_st_.pipe) { err = "the instanced draw was not recorded"; ok = false; }
     if (ok && !blend_cmds_.empty() && blend_sel_ >= blend_cmds_.size()) {
         err = "draw " + std::to_string(blend_draw_) + ": no blend choice equals its recorded constants";
@@ -1511,6 +1991,7 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
             vkCmdCopyImageToBuffer(g.cmd, rimg[i]->img, VK_IMAGE_LAYOUT_GENERAL, read_buf_.buf, 1, &rcopy[i]);
     }
     g.submit_wait();
+    if (time_on_) time_stage("player: prepare: carries, reads, static upload submitted and waited");
     if (inst_draw_) {
         // The instance data through ring_, a ring's worth at a time: no
         // staging buffer of its full size (the driver keeps freed host
@@ -1534,6 +2015,7 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
         g.submit_wait();
     }
     if (mem_on_) fury_mem_stage("player: uploads (static, instance)");
+    if (time_on_) time_stage("player: prepare: instance data uploaded");
     inst_src_.clear();
     for (Buffer* b : { &stage_, &ring_ }) {
         if (!b->buf) continue;
@@ -1542,14 +2024,18 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
         *b = Buffer();
     }
     std::vector<uint8_t>().swap(rec_);
+    info_.clear(); info_made_ = false;   // draw_info and bound answer from rec_ (now none)
+    bound_.clear(); bound_made_ = false;
     for (auto& kv : pipes_) { kv.second.rec = nullptr; std::vector<uint32_t>().swap(kv.second.vs); std::vector<uint32_t>().swap(kv.second.ps); }
     if (mem_on_) fury_mem_stage("player: stage, ring, record, SPIR-V freed");
+    if (time_on_) time_stage("player: prepare: stage, ring, record, SPIR-V freed");
     return true;
 }
 
 bool Player::make_set(VkBuffer buf, VkDeviceSize vsat, uint32_t vs_n, VkDeviceSize psat, uint32_t ps_n,
                       const rec_textures& tex, VkDescriptorSet& set)
 {
+    const TimeAdd timed(time_on_, time_set_ms_, &time_sets_);
     VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dai.descriptorPool = dpool_; dai.descriptorSetCount = 1; dai.pSetLayouts = &dsl_;
     const size_t p0 = mem_on_ ? fury_private_bytes() : 0;
@@ -1681,9 +2167,12 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
     // everything to g.cmd, once.
     cmd_ = live ? frame_cmd_ : g.cmd;
     uint32_t draw = 0, drawn = 0, last_target = 0;
+    std::vector<uint32_t> pf_sorted = per_frame;   // membership only (binary search)
+    std::sort(pf_sorted.begin(), pf_sorted.end());
+    auto is_per_frame = [&](uint32_t d) { return std::binary_search(pf_sorted.begin(), pf_sorted.end(), d); };
     auto alloc = [&](VkDeviceSize bytes, VkDeviceSize align) -> std::pair<Buffer*, VkDeviceSize> {
         if (!live) return { &ring_, ring_alloc(bytes, align) };
-        Buffer* b = std::find(per_frame.begin(), per_frame.end(), draw) != per_frame.end() ? &dyn_ : &stage_;
+        Buffer* b = is_per_frame(draw) ? &dyn_ : &stage_;
         const VkDeviceSize at = (b->used + align - 1) / align * align;
         b->used = at + bytes;
         return { b, at };   // stage_: written here, drawn from static_ at the same offset
@@ -1757,6 +2246,95 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         for (const Segment& s : merge_) if (d >= s.first && d <= s.last) return true;
         return false;
     };
+    // twin_clear() (live): at a clear of colour target T (no twin yet), the
+    // stream from `from` on, with the state st as it stands: T's next use is a
+    // drawn draw into it antialiased at grid (gx, gy), whose twins ms_twin will
+    // make (the same conditions), with only clears of T and ops that touch
+    // nothing of T between (no segment boundary, no draw sampling T, no copy,
+    // write, snapshot or release of it, nothing created).
+    auto twin_due = [&](uint32_t T, size_t from, uint32_t& gx, uint32_t& gy) -> bool {
+        if (!live || !twin_clear_ || !g.sample_shading) return false;
+        auto ti = objs_.find(T);
+        if (ti == objs_.end() || ti->second.kind != 2 || ti->second.ms.img) return false;
+        uint32_t targets[4], ntargets = st.ntargets, depth = st.depth, sx = st.sx, sy = st.sy, d = draw;
+        memcpy(targets, st.targets, sizeof targets);
+        rec_textures tex; memcpy(&tex, &st.tex, sizeof tex);
+        std::vector<uint32_t> shows_t{ T };   // T and its views
+        for (const auto& kv : objs_) if (kv.second.kind == 3 && kv.second.owner == T) shows_t.push_back(kv.first);
+        auto is_t = [&](uint32_t h) { return std::find(shows_t.begin(), shows_t.end(), h) != shows_t.end(); };
+        std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> made;   // created after the clear: its size
+        auto twin_ok = [&](uint32_t id) {   // ms_twin(id, sx, sy) succeeds
+            auto mi = made.find(id);
+            if (mi != made.end()) return mi->second.first % sx == 0 && mi->second.second % sy == 0;
+            auto it = objs_.find(id);
+            if (it == objs_.end()) return true;   // not made: not bound
+            const Obj& ob = it->second;
+            return ob.ms.img ? ob.sx == sx && ob.sy == sy : ob.im.w % sx == 0 && ob.im.h % sy == 0;
+        };
+        for (size_t o = from; o + 8 <= rec_.size();) {
+            uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
+            const uint32_t* w = (const uint32_t*)&rec_[o + 8];
+            o += 8 + bytes;
+            switch (op) {
+            case REC_MARK:
+                d = w[0];
+                for (const Segment& s : segs_) if (d == s.first) return false;
+                if (!segs_.empty() && d == segs_.back().last + 1) return false;
+                break;
+            case REC_SAMPLE_GRID: sx = w[0] ? w[0] : 1; sy = w[1] ? w[1] : 1; break;
+            case REC_BIND_TARGETS:
+                ntargets = w[0] > 4 ? 4 : w[0]; depth = w[1];
+                for (uint32_t i = 0; i < ntargets; i++) targets[i] = w[2 + i];
+                break;
+            case REC_BIND_TEXTURES: memcpy(&tex, &rec_[o - bytes], sizeof tex); break;
+            case REC_SURFACE_VIEW: case REC_SRGB_VIEW: if (is_t(w[1])) shows_t.push_back(w[0]); break;
+            case REC_CLEAR_COLOR: case REC_CLEAR_COLOR_RECT: break;   // cleared again: both, then
+            case REC_TARGET_WRITE: if (w[0] == T) return false; break;
+            case REC_COPY_TARGET: if (w[0] == T || w[2] == T) return false; break;
+            case REC_COLOR_SNAPSHOT: if (w[1] == T) return false; break;
+            case REC_RELEASE: if (w[0] == T) return false; break;
+            case REC_TARGET_CREATE: if (w[0] == T) return false; made[w[0]] = { w[2], w[3] }; break;
+            case REC_DEPTH_CREATE: made[w[0]] = { w[1], w[2] }; break;
+            case REC_DRAW: {
+                if (d >= REC_VARIANT_MARK || skipped(d)) break;   // no command
+                if (d > last_draw) return false;
+                for (uint32_t u = 0; u < 16; u++) if ((tex.mask >> u & 1) && is_t(tex.unit[u].handle)) return false;
+                bool into = false;
+                for (uint32_t i = 0; i < ntargets; i++) into |= targets[i] == T;
+                if (!into) break;
+                const uint32_t n = sx * sy;
+                if (n != 2 && n != 4) return false;
+                for (uint32_t i = 0; i < ntargets; i++) if (!twin_ok(targets[i])) return false;
+                if (depth && !twin_ok(depth)) return false;
+                gx = sx; gy = sy;
+                return true;
+            }
+            default: break;
+            }
+        }
+        return false;
+    };
+    uint32_t twins_cleared = 0;
+    std::string twin_list;
+    // dont_care_loads() (live): the fragment program may drop samples (kill,
+    // terminate, demote, or writes the sample mask).
+    auto ps_may_drop = [&](uint32_t pipe) {
+        auto it = pipes_.find(pipe);
+        if (it == pipes_.end()) return true;
+        const std::vector<uint32_t>& s = it->second.ps;
+        if (s.size() < 5) return true;
+        for (size_t i = 5; i < s.size();) {
+            const uint32_t opc = s[i] & 0xFFFFu, len = s[i] >> 16;
+            if (!len || i + len > s.size()) return true;
+            if (opc == 252 || opc == 4416 || opc == 5380) return true;   // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation
+            if (opc == 71 && len >= 4 && s[i + 2] == 11 && s[i + 3] == 20) return true;   // OpDecorate BuiltIn SampleMask
+            if (opc == 72 && len >= 5 && s[i + 3] == 11 && s[i + 4] == 20) return true;   // OpMemberDecorate BuiltIn SampleMask
+            i += len;
+        }
+        return false;
+    };
+    std::string dont_care_list, load_kept;
+    uint32_t dont_care_n = 0, per_frame_unchecked = 0;
     auto note_would = [&]() {   // a stretch of draws the rule would join, closed
         if (!would_first) return;
         would_n += would_last - would_first;   // pass boundaries the rule would drop there
@@ -1977,6 +2555,13 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             vkCmdClearColorImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
             Obj& to = objs_[w[0]];
+            uint32_t gx = 1, gy = 1;
+            if (!to.ms.img && twin_due(w[0], o, gx, gy)) {   // twin_clear(): its twin now, cleared below
+                mem_obj_ = w[0];
+                if (!ms_twin(to, gx, gy)) { err = "target " + std::to_string(w[0]) + ": its twin"; return false; }
+                twins_cleared++;
+                twin_list += (twin_list.empty() ? "" : ", ") + std::to_string(w[0]) + " before draw " + std::to_string(draw + 1);
+            }
             if (to.ms.img) {   // a twin: both cleared
                 vkCmdClearColorImage(cmd_, to.ms.img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
                 to.ms_state = MS_SYNC;
@@ -2154,9 +2739,12 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             memcpy(cb->map + vsat, st.vs, st.vs_n);
             const VkDeviceSize psat = alloc(st.ps_n, ua).second;
             memcpy(cb->map + psat, st.ps, st.ps_n);
+            // fixed_geometry(): its vertices and vertex constants stay the recorded
+            // ones (dont_care_loads' proof): its patch gives the fragment constants only.
+            const bool fixed = live && std::find(fixed_.begin(), fixed_.end(), draw) != fixed_.end();
             if (cb == &dyn_)
-                patches_[draw] = { (float(*)[4])(cb->map + vsat), (float(*)[4])(cb->map + psat), vb ? vb->map + vat : nullptr,
-                                   vb ? nv : 0, stride };
+                patches_[draw] = { fixed ? nullptr : (float(*)[4])(cb->map + vsat), (float(*)[4])(cb->map + psat),
+                                   vb && !fixed ? vb->map + vat : nullptr, vb && !fixed ? nv : 0, fixed ? 0 : stride };
 
             VkDescriptorSet set;
             if (!make_set(drawn_from(cb)->buf, vsat, st.vs_n, psat, st.ps_n, st.tex, set)) { err = "descriptor pool"; return false; }
@@ -2229,6 +2817,47 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 const uint32_t x1 = std::min((st.sc[0] + st.sc[2] + sx - 1) / sx, rw);
                 const uint32_t y1 = std::min((st.sc[1] + st.sc[3] + sy - 1) / sy, rh);
                 sc = { { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
+            }
+            // dont_care_loads(): a draw that begins its pass (open_ is the pass it
+            // joins) and overwrites every sample of its one target.
+            if (live && dont_care_ && !inst && !(draw == blend_draw_ && !blend_cmds_.empty()) && !open_.cb) {
+                const bool pf = is_per_frame(draw);
+                std::string why;
+                rec_pipeline r;
+                if (pf && !fixed) per_frame_unchecked++;
+                else if (!rs_of(st.pipe, r)) why = "no pipeline record";
+                else if (st.ntargets != 1 || r.rt_count > 1) why = "several targets";
+                else if (r.rs[RS_BLEND]) why = "blend";
+                else if (!(r.rs[RS_COLOR_MASK] & 0xFFu) || !(r.rs[RS_COLOR_MASK] & 0xFF00u) || !(r.rs[RS_COLOR_MASK] & 0xFF0000u) ||
+                         !(r.rs[RS_COLOR_MASK] & 0xFF000000u))
+                    why = "write mask";
+                else if (r.rs[RS_ALPHA_TEST]) why = "alpha test";
+                else if (r.rs[RS_DEPTH_TEST] || r.rs[RS_STENCIL]) why = "depth or stencil test";
+                else if ((st.aa & 0x11u) == 0x11u) why = "alpha to coverage";
+                else if (msi && ((st.aa >> 16) & ((1u << (sx * sy)) - 1u)) != (1u << (sx * sy)) - 1u) why = "sample mask";
+                else if (ps_may_drop(st.pipe)) why = "the fragment program may drop samples";
+                else if (sc.offset.x > 0 || sc.offset.y > 0 || (uint32_t)sc.offset.x + sc.extent.width < rw ||
+                         (uint32_t)sc.offset.y + sc.extent.height < rh)
+                    why = "scissor";
+                else if (!(vp.x <= 0.0f && vp.y <= 0.0f && vp.x + vp.width >= (float)rw && vp.y + vp.height >= (float)rh)) why = "viewport";
+                else {
+                    const Obj& tg = objs_[st.targets[0]];
+                    for (uint32_t u = 0; u < 16 && why.empty(); u++) {
+                        if (!(st.tex.mask >> u & 1)) continue;
+                        const Image* im = image_of(st.tex.unit[u].handle);
+                        if (im && im->img && (im->img == tg.im.img || im->img == tg.ms.img)) why = "samples its target";
+                    }
+                    if (why.empty()) overwrite_full(st.pipe, p + 16, nv, stride, ni, st.vs, st.vs_n, vp, rw, rh, why);
+                }
+                if (!(pf && !fixed)) {
+                    if (why.empty()) {
+                        ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                        dont_care_n++;
+                        dont_care_list += (dont_care_list.empty() ? "" : ", ") + std::to_string(draw);
+                    } else {
+                        load_kept += (load_kept.empty() ? "" : ", ") + std::to_string(draw) + " (" + why + ")";
+                    }
+                }
             }
             if (inst) {
                 // Its own command buffer, re-recorded on a source change
@@ -2331,6 +2960,15 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         depth_note_ = dropped_depth.empty() ? std::string("no depth attachment dropped")
                                             : "depth attachment dropped (its test cannot fail) at draws " + dropped_depth;
         fprintf(stderr, "player: %s\n", depth_note_.c_str());
+        overwrite_note_ = (twin_clear_ ? "twins cleared with their target (no conversion): " + std::to_string(twins_cleared) +
+                                             (twin_list.empty() ? std::string() : " (" + twin_list + ")")
+                                       : std::string("twin clear off")) +
+                          "; " + (!dont_care_ ? std::string("loads DONT_CARE off")
+                                  : "load DONT_CARE (the draw overwrites its target) at " + std::to_string(dont_care_n) + " draws (" +
+                                        (dont_care_list.empty() ? std::string("none") : dont_care_list) + "); LOAD kept at " +
+                                        (load_kept.empty() ? std::string("none") : load_kept) + "; " + std::to_string(per_frame_unchecked) +
+                                        " per-frame draws with free geometry not checked");
+        fprintf(stderr, "player: %s\n", overwrite_note_.c_str());
     }
     if (!live) for (auto& kv : objs_) ms_to_grid(&kv.second);   // for the dumps
     g.submit_wait();

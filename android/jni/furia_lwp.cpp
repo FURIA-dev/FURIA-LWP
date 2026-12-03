@@ -24,12 +24,33 @@
 //
 // Data: the APK's assets/data/ (data/ of the repository); the files the loaders
 // read by path are copied once into the app's files dir (files/data/, again only
-// when the APK's install time changes). Models: <external files dir>/models/, the
-// same layout as models/ on Windows; the default set (Fury). None: a black
-// surface, looked for again when the wallpaper is shown again.
+// when the APK's install time changes; 1080p's record when first chosen). Models:
+// a root with the same layout as models/ on Windows, chosen by the Java side
+// (ModelFolder.java: the mirror of the folder the user picked, the old external
+// files dir's models/, or the APK's examples) and given at nativeInit and by
+// nativeModelsChanged; the set of the settings (default Fury), else Fury, else
+// every model under the root. None at all: a black surface, looked for again when
+// the wallpaper is shown again or the settings or the models change.
+//
+// Settings: <files dir>/settings.ini (furia_settings.h: the Windows build's keys),
+// written by the settings screen, which then calls nativeSettingsChanged: read and
+// applied before the next frame drawn (apply_settings: in place, or a new player
+// and scene for the shape keys and the model set, or the record prepared anew for
+// the resolution), as wallpaper_main.cpp play() applies the Windows settings
+// window's Apply. Battery saver (nativePowerSave, the service's receiver) with
+// [android] pause_battery_saver: no frame drawn, the last one kept on screen.
+//
+// Memory (0.5): a hidden Engine's swapchain is released after kSwapReleaseAfter
+// hidden (render_thread; prof.txt swap_release=0 keeps it) and made anew when shown;
+// the whole renderer (player, scene, device, every Engine's surface and swapchain) is
+// released on nativeReleaseRenderer (FuriaWallpaperService: deep idle, or the screen
+// off for [android] free_after_minutes) while no Engine is visible, and built again
+// by the next frame as at the start. Each return to visible logs the time from the
+// visibility callback to the first frame presented, and what was made anew.
 //
 // Log: logcat tag FURIA-LWP.
 
+#include <cstddef>
 #include <cstdint>
 
 #include "fury_models.h"
@@ -37,7 +58,9 @@
 #include "player.h"
 #include "present_frag.h"
 #include "present_vert.h"
+#include "furia_audio.h"
 #include "furia_prof.h"
+#include "furia_settings.h"
 
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
@@ -70,6 +93,18 @@ using Clock = std::chrono::steady_clock;
 
 static double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
+// The build's steps (fury_time_mark, src/player.h): each logged with the time since
+// the step before (g_time_last, set where a build starts); a note (no step) as it is,
+// its own time left out. Render thread only, under g_gpu.
+static Clock::time_point g_time_last;
+static void time_mark(const char* what, bool step)
+{
+    const auto t0 = Clock::now();
+    if (!step) { LOGI("build:            %s", what); g_time_last += Clock::now() - t0; return; }
+    LOGI("build: %7.1f ms  %s", ms_since(g_time_last), what);
+    g_time_last = Clock::now();
+}
+
 static int64_t cpu_ns(clockid_t id)
 {
     timespec ts{};
@@ -79,7 +114,31 @@ static int64_t cpu_ns(clockid_t id)
 
 // ---- process state (nativeInit) ------------------------------------------------
 
-static std::string g_files, g_models, g_stamp;   // files dir, <external files dir>/models, the APK's install time
+static std::string g_files, g_models, g_stamp;   // files dir, the model root (ModelFolder.java), the APK's install time
+// Bumped by nativeModelsChanged: the files under the root changed (a sync of the
+// picked folder), so a set of the same paths is loaded again.
+static std::atomic<unsigned> g_models_gen{ 0 };
+static bool g_stamp_ok = false;                   // files/data was current at the first data_files (data_1080)
+
+// The settings screen wrote settings.ini: read and applied before the next frame.
+static std::atomic<bool> g_settings_dirty{ false };
+// Battery saver: the system's state (nativePowerSave), the setting ([android]
+// pause_battery_saver), the switch saver=1 (files/prof.txt: a test without the
+// system setting). While it holds, no frame: the last one stays on screen.
+static std::atomic<bool> g_power_save{ false }, g_pause_saver{ false }, g_saver_forced{ false };
+static bool saver_holds() { return (g_power_save || g_saver_forced) && g_pause_saver; }
+// Bumped by a settings change: an Engine held by the battery saver draws one frame
+// more (the change shown).
+static std::atomic<unsigned> g_redraw{ 0 };
+static std::string settings_path() { return g_files + "/settings.ini"; }
+// A hidden Engine's swapchain released after this long hidden (switch swap_release,
+// read with the device; on by default).
+static constexpr auto kSwapReleaseAfter = std::chrono::seconds(30);
+static std::atomic<bool> g_swap_release{ true };
+// Under g_gpu: the renderer was released (nativeReleaseRenderer); the next one built
+// logs its time (from g_rebuild_t0, the frame that started it).
+static bool g_renderer_released = false;
+static std::chrono::steady_clock::time_point g_rebuild_t0;
 static AAssetManager* g_assets = nullptr;
 static jobject g_assets_ref = nullptr;            // keeps the AssetManager alive
 
@@ -130,7 +189,7 @@ static bool data_file(const char* name, bool stamp_ok, std::string& path, size_t
     return true;
 }
 
-struct DataPaths { std::string rec, spv, env; };
+struct DataPaths { std::string rec, spv, env, eq, rec1080, spv1080; };
 
 static bool data_files(DataPaths& d, std::string& err)
 {
@@ -144,13 +203,31 @@ static bool data_files(DataPaths& d, std::string& err)
         fclose(f);
     }
     size_t copied = 0;
+    if (!stamp_ok) {   // 1080p's copies are made when it is chosen (data_1080): an old one goes now
+        remove((g_files + "/data/1080.rec").c_str());
+        remove((g_files + "/data/1080.spv").c_str());
+    }
+    g_stamp_ok = stamp_ok;
     if (!data_file("720.rec", stamp_ok, d.rec, copied, err) || !data_file("720.spv", stamp_ok, d.spv, copied, err) ||
-        !data_file("fury.env", stamp_ok, d.env, copied, err))
+        !data_file("fury.env", stamp_ok, d.env, copied, err) || !data_file("fury_menu_eq.bin", stamp_ok, d.eq, copied, err))
         return false;
     if (!stamp_ok)
         if (FILE* f = fopen(stamp_path.c_str(), "wb")) { fputs(g_stamp.c_str(), f); fclose(f); }
     LOGI("data: %s in %.1f ms (%.1f MB copied from the APK)", copied ? "copied to files/data" : "files/data current",
          ms_since(t0), copied / 1048576.0);
+    return true;
+}
+
+// 1080p's record and programs (12 MB), copied when the resolution is first chosen.
+static bool data_1080(DataPaths& d, std::string& err)
+{
+    if (!d.rec1080.empty()) return true;
+    const auto t0 = Clock::now();
+    size_t copied = 0;
+    std::string rec, spv;
+    if (!data_file("1080.rec", g_stamp_ok, rec, copied, err) || !data_file("1080.spv", g_stamp_ok, spv, copied, err)) return false;
+    d.rec1080 = rec; d.spv1080 = spv;
+    LOGI("data: 1080p %s in %.1f ms (%.1f MB copied from the APK)", copied ? "copied to files/data" : "current", ms_since(t0), copied / 1048576.0);
     return true;
 }
 
@@ -170,9 +247,246 @@ struct Renderer {
     long long frames = 0;
     PFN_vkCmdPushConstants push = nullptr;   // not among vk.h's (the Windows player has no use for it)
     ProfConfig cfg;                          // files/prof.txt (furia_prof.h): read with the device
+    // The settings as applied, and what play() keeps on Windows for its rebuild:
+    AndroidSettings set;
+    std::string rec, spv;                    // the record playing (720p or 1080p)
+    int kind = 0;
+    uint32_t seed = 0;
+    std::vector<std::wstring> model_files;   // the set loaded
+    unsigned models_gen = 0;                 // g_models_gen when it was loaded
+    FuryMenuTheme theme;                     // data/fury_menu_eq.bin ([music] source=menu)
+    bool has_theme = false;
+    int64_t t0 = 0;                          // ns, steady clock: the theme's time 0 (the renderer's start), kept across rebuilds
+    uint64_t gen = 0;                        // bumped when the player changes: every Engine's present pass made anew
+    size_t cache_bytes = 0;                  // the pipeline cache's size as read or last written (cache_open, cache_save)
 };
 static std::mutex g_gpu;
 static Renderer* g_r = nullptr;
+
+// ---- the pipeline cache on disk ----------------------------------------------------
+// <files>/pipeline_cache.bin: CacheHead, then vkGetPipelineCacheData's bytes. Read
+// after the device is made (cache_open): used only when our header and the
+// driver's own (VkPipelineCacheHeaderVersionOne) both name this GPU (vendor,
+// device, pipelineCacheUUID; ours also the driver version) and ours this APK's
+// install time; else ignored (logged) and written anew. Written (cache_save) when
+// its size differs from what was read or last written: by a render thread going
+// hidden (the data fetched under g_gpu, the file written after it), and before the
+// device goes (nativeReleaseRenderer, renderer_destroy: nothing visible then);
+// pipeline_cache.bin.part first, then renamed over. Switch pipeline_cache=0: none.
+
+struct CacheHead {
+    char magic[8];             // "FURIAPC1"
+    uint32_t vendor, device, driver;
+    uint8_t uuid[VK_UUID_SIZE];
+    char stamp[64];            // g_stamp, NUL-padded
+    uint64_t bytes;            // the driver's data that follows
+};
+static PFN_vkCreatePipelineCache s_create_cache = nullptr;
+static PFN_vkGetPipelineCacheData s_cache_data = nullptr;
+static PFN_vkDestroyPipelineCache s_destroy_cache = nullptr;
+static std::mutex g_cache_file;   // one writer at a time
+
+static std::string cache_path() { return g_files + "/pipeline_cache.bin"; }
+
+static CacheHead cache_head(const Gpu& g, uint64_t bytes)
+{
+    CacheHead h{};
+    memcpy(h.magic, "FURIAPC1", 8);
+    h.vendor = g.props.vendorID; h.device = g.props.deviceID; h.driver = g.props.driverVersion;
+    memcpy(h.uuid, g.props.pipelineCacheUUID, VK_UUID_SIZE);
+    strncpy(h.stamp, g_stamp.c_str(), sizeof h.stamp - 1);
+    h.bytes = bytes;
+    return h;
+}
+
+// After Gpu::init (r.g), before the player: the cache made, from the file when valid.
+static void cache_open(Renderer& r)
+{
+    Gpu& g = r.g;
+    r.cache_bytes = 0;
+    if (!r.cfg.pipeline_cache) { LOGI("pipeline cache: off (switch pipeline_cache=0)"); return; }
+    s_create_cache = (PFN_vkCreatePipelineCache)vkGetDeviceProcAddr(g.device, "vkCreatePipelineCache");
+    s_cache_data = (PFN_vkGetPipelineCacheData)vkGetDeviceProcAddr(g.device, "vkGetPipelineCacheData");
+    s_destroy_cache = (PFN_vkDestroyPipelineCache)vkGetDeviceProcAddr(g.device, "vkDestroyPipelineCache");
+    if (!s_create_cache || !s_cache_data || !s_destroy_cache) { LOGE("pipeline cache: no entry points: none"); return; }
+    const auto t0 = Clock::now();
+    std::vector<uint8_t> file;
+    std::string why;
+    if (FILE* f = fopen(cache_path().c_str(), "rb")) {
+        fseek(f, 0, SEEK_END);
+        const long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        if (n > 0) { file.resize((size_t)n); if (fread(file.data(), 1, file.size(), f) != file.size()) file.clear(); }
+        fclose(f);
+        if (file.empty()) why = "unreadable";
+    } else why = "no file";
+    const uint8_t* blob = nullptr;
+    size_t blob_n = 0;
+    if (why.empty()) {
+        const CacheHead want = cache_head(g, 0);
+        CacheHead h{};
+        if (file.size() < sizeof h) why = "shorter than its header";
+        else {
+            memcpy(&h, file.data(), sizeof h);
+            blob = file.data() + sizeof h;
+            blob_n = file.size() - sizeof h;
+            if (memcmp(h.magic, want.magic, 8)) why = "not ours";
+            else if (h.vendor != want.vendor || h.device != want.device || memcmp(h.uuid, want.uuid, VK_UUID_SIZE)) why = "another GPU";
+            else if (h.driver != want.driver) why = "another driver version";
+            else if (memcmp(h.stamp, want.stamp, sizeof h.stamp)) why = "another APK";
+            else if (h.bytes != blob_n) why = "truncated";
+            else {
+                // The driver's header: VkPipelineCacheHeaderVersionOne.
+                uint32_t vh[4];
+                if (blob_n < 16 + VK_UUID_SIZE) why = "no driver header";
+                else {
+                    memcpy(vh, blob, 16);
+                    if (vh[0] < 16 + VK_UUID_SIZE || vh[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) why = "driver header of another version";
+                    else if (vh[2] != want.vendor || vh[3] != want.device || memcmp(blob + 16, want.uuid, VK_UUID_SIZE)) why = "driver header for another GPU";
+                }
+            }
+        }
+    }
+    VkPipelineCacheCreateInfo ci{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+    if (why.empty()) { ci.initialDataSize = blob_n; ci.pInitialData = blob; }
+    VkResult res = s_create_cache(g.device, &ci, nullptr, &g.pipeline_cache);
+    if (res != VK_SUCCESS && why.empty()) {   // the driver refused the data: an empty one
+        why = "refused by the driver (" + std::to_string((int)res) + ")";
+        ci.initialDataSize = 0; ci.pInitialData = nullptr;
+        res = s_create_cache(g.device, &ci, nullptr, &g.pipeline_cache);
+    }
+    if (res != VK_SUCCESS) { g.pipeline_cache = VK_NULL_HANDLE; LOGE("pipeline cache: none (vkCreatePipelineCache %d)", (int)res); return; }
+    if (why.empty()) {
+        r.cache_bytes = blob_n;
+        LOGI("pipeline cache: %zu bytes read from %s in %.1f ms", blob_n, cache_path().c_str(), ms_since(t0));
+    } else {
+        LOGI("pipeline cache: %s ignored (%s): empty, written anew", cache_path().c_str(), why.c_str());
+    }
+}
+
+// The cache's data when it changed since read or last written (g_gpu held); empty
+// when not.
+static std::vector<uint8_t> cache_fetch(Renderer& r)
+{
+    std::vector<uint8_t> out;
+    Gpu& g = r.g;
+    if (!g.pipeline_cache || !s_cache_data) return out;
+    size_t n = 0;
+    if (s_cache_data(g.device, g.pipeline_cache, &n, nullptr) != VK_SUCCESS || n == 0 || n == r.cache_bytes) return out;
+    const CacheHead h = cache_head(g, n);
+    out.resize(sizeof h + n);
+    memcpy(out.data(), &h, sizeof h);
+    if (s_cache_data(g.device, g.pipeline_cache, &n, out.data() + sizeof h) != VK_SUCCESS) { out.clear(); return out; }
+    out.resize(sizeof h + n);
+    memcpy(out.data() + offsetof(CacheHead, bytes), &n, sizeof(uint64_t));
+    r.cache_bytes = n;
+    return out;
+}
+
+// `data` (cache_fetch's) to the file: .part, then renamed over.
+static void cache_write(const std::vector<uint8_t>& data, const char* when)
+{
+    if (data.empty()) return;
+    std::lock_guard<std::mutex> l(g_cache_file);
+    const auto t0 = Clock::now();
+    const std::string path = cache_path(), part = path + ".part";
+    FILE* f = fopen(part.c_str(), "wb");
+    bool ok = f && fwrite(data.data(), 1, data.size(), f) == data.size();
+    if (f) {
+        ok = fflush(f) == 0 && ok;
+        ok = fsync(fileno(f)) == 0 && ok;
+        ok = fclose(f) == 0 && ok;
+    }
+    if (ok) ok = rename(part.c_str(), path.c_str()) == 0;
+    if (ok) LOGI("pipeline cache: %zu bytes written (%s) in %.1f ms", data.size() - sizeof(CacheHead), when, ms_since(t0));
+    else { LOGE("pipeline cache: writing %s failed (%s)", path.c_str(), when); unlink(part.c_str()); }
+}
+
+// Before Gpu::destroy (g_gpu held, nothing visible): written if changed, then gone.
+static void cache_close(Renderer& r, const char* when)
+{
+    if (!r.g.pipeline_cache) return;
+    cache_write(cache_fetch(r), when);
+    s_destroy_cache(r.g.device, r.g.pipeline_cache, nullptr);
+    r.g.pipeline_cache = VK_NULL_HANDLE;
+}
+
+// ---- the pipelines made ahead (0.7) ------------------------------------------------
+// The last build's pipeline keys (Player::keys): kept in the process (g_keys, across a
+// renderer release) and in <files>/pipeline_keys.bin (across a service restart):
+// "FURIAPK1", the record's and the SPIR-V's sizes, the count, the keys. The next build
+// gives them to Player::premake after load: the pipelines made on up to 8 threads at
+// once, which the build then finds made (same key, same create info); those it does not
+// ask for are destroyed after it. Keys of another record: dropped. Switch premake=0:
+// none. Written only when they changed (a new record, settings or APK).
+struct KeysHead { char magic[8]; uint64_t rec_bytes, spv_bytes; uint32_t n, key_bytes; };
+static std::vector<Player::PipeKey> g_keys;
+static uint64_t g_keys_rec = 0, g_keys_spv = 0;
+static bool g_keys_read = false;
+
+static std::string keys_path() { return g_files + "/pipeline_keys.bin"; }
+
+static uint64_t file_bytes(const std::string& path)
+{
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0;
+}
+
+// The keys for this record: the process's, else the file's (read once a process).
+static std::vector<Player::PipeKey> keys_for(const std::string& rec, const std::string& spv, const char*& from)
+{
+    const uint64_t rb = file_bytes(rec), sb = file_bytes(spv);
+    if (!g_keys_read) {
+        g_keys_read = true;
+        if (FILE* f = fopen(keys_path().c_str(), "rb")) {
+            KeysHead h{};
+            if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "FURIAPK1", 8) && h.key_bytes == sizeof(Player::PipeKey) &&
+                h.n <= 4096) {
+                std::vector<Player::PipeKey> k(h.n);
+                if (fread(k.data(), sizeof(Player::PipeKey), h.n, f) == h.n) { g_keys = k; g_keys_rec = h.rec_bytes; g_keys_spv = h.spv_bytes; }
+            }
+            fclose(f);
+        }
+        from = "files/pipeline_keys.bin";
+    } else from = "the last build";
+    if (g_keys_rec != rb || g_keys_spv != sb) return {};
+    return g_keys;
+}
+
+// After a build: its keys kept, and written when they changed.
+static void keys_keep(const Player& p, const std::string& rec, const std::string& spv)
+{
+    const std::vector<Player::PipeKey>& k = p.keys();
+    const uint64_t rb = file_bytes(rec), sb = file_bytes(spv);
+    const bool same = rb == g_keys_rec && sb == g_keys_spv && k.size() == g_keys.size() &&
+                      (k.empty() || !memcmp(k.data(), g_keys.data(), k.size() * sizeof k[0]));
+    if (same) return;
+    g_keys = k; g_keys_rec = rb; g_keys_spv = sb;
+    KeysHead h{};
+    memcpy(h.magic, "FURIAPK1", 8);
+    h.rec_bytes = rb; h.spv_bytes = sb; h.n = (uint32_t)k.size(); h.key_bytes = sizeof(Player::PipeKey);
+    const std::string path = keys_path(), part = path + ".part";
+    FILE* f = fopen(part.c_str(), "wb");
+    bool ok = f && fwrite(&h, sizeof h, 1, f) == 1 && (k.empty() || fwrite(k.data(), sizeof k[0], k.size(), f) == k.size());
+    if (f) ok = fclose(f) == 0 && ok;
+    if (ok) ok = rename(part.c_str(), path.c_str()) == 0;
+    if (ok) LOGI("pipelines: %zu keys written to files/pipeline_keys.bin", k.size());
+    else { LOGE("pipelines: writing %s failed", path.c_str()); unlink(part.c_str()); }
+}
+
+// After Player::load: the last build's pipelines made ahead, on several threads.
+static void premake(Renderer& r, Player& p)
+{
+    if (!r.cfg.premake) { LOGI("pipelines: none made ahead (switch premake=0)"); return; }
+    const char* from = "";
+    const std::vector<Player::PipeKey> keys = keys_for(r.rec, r.spv, from);
+    if (keys.empty()) { LOGI("pipelines: no keys for this record (%s): made one by one by the build", from); return; }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned threads = std::min(8u, hw ? hw : 1u);
+    if (p.premake(keys, threads))
+        LOGI("pipelines: %zu keys (%s): being made on %u threads while the models load (joined at the player's prepare)", keys.size(), from, threads);
+    else LOGI("pipelines: %zu keys (%s): none of this record's", keys.size(), from);
+}
 
 static void log_device(Gpu& g)
 {
@@ -200,6 +514,94 @@ static void log_device(Gpu& g)
          (int)g.depth_format, g.depth_only_format ? " (+D32 alone)" : "", (int)g.sample_shading, (int)g.alpha_to_one);
 }
 
+// ---- the model set (wallpaper_main.cpp model_set, load_set) ----------------------
+
+struct ModelSet {
+    std::vector<std::wstring> files;
+    std::vector<std::string> names;
+    const char* how = "";
+};
+
+// The files the selection gives under the model root; none: the default's (Fury);
+// none either: every model under the root (Android only: the root may be the APK's
+// examples or a folder of the user's without Fury; SettingsActivity shows the same).
+// (Windows' last fallback, the extracted folder's 19 ships, has no Android twin.)
+// Under g_gpu (g_models).
+static ModelSet model_set(const std::vector<std::wstring>& sel)
+{
+    ModelSet m;
+    const std::wstring root = fury_wide(g_models);
+    m.files = fury_models_resolve(root, sel, &m.names);
+    m.how = "as chosen";
+    if (m.files.empty()) {
+        m.names.clear();
+        m.files = fury_models_resolve(root, fury_models_default(), &m.names);
+        m.how = "the chosen give none: the default, Fury";
+    }
+    if (m.files.empty()) {
+        const std::vector<FuryModelNode> nodes = fury_models_scan(root);
+        std::vector<std::wstring> all;
+        for (int i : fury_models_top(nodes)) all.push_back(nodes[i].rel);
+        m.names.clear();
+        m.files = fury_models_resolve(root, all, &m.names);
+        m.how = "neither the chosen nor Fury here: every model of the root";
+    }
+    return m;
+}
+
+// The set into a scene; when none of it loads, the default's. `m` ends as the set loaded.
+static bool load_set(Player& player, FuryScene& scene, ModelSet& m, std::string& err)
+{
+    std::vector<ModelSet> tries{ m };
+    ModelSet d = model_set(fury_models_default());
+    d.how = "none of the chosen loads: the default";
+    if (d.files != m.files) tries.push_back(d);
+    for (const ModelSet& t : tries) {
+        if (t.files.empty()) continue;
+        std::string skipped;
+        const bool ok = scene.load_models(player, t.files, t.names, skipped, err);
+        if (!skipped.empty()) LOGI("models left out: %s", skipped.c_str());
+        if (ok) { m = t; return true; }
+    }
+    if (err.empty()) err = "no models";
+    return false;
+}
+
+static void log_set(const char* what, const ModelSet& m, const FuryScene& scene)
+{
+    std::string list;
+    for (int i = 0; i < scene.clouds(); i++) list += (i ? ", " : "") + std::string(scene.cloud_name(i));
+    LOGI("%s: %d of %zu loaded (%s) from %s: %s", what, scene.clouds(), m.files.size(), m.how, g_models.c_str(), list.c_str());
+}
+
+// ---- the settings ----------------------------------------------------------------------
+
+// settings.ini as the renderer plays it: the music source's default as wWinMain
+// resolves it (the menu theme when its table is there, else none).
+static AndroidSettings read_settings(const Renderer& r)
+{
+    AndroidSettings s;
+    const bool there = android_settings_load(settings_path(), s);
+    if (s.music < 0 || (s.music == kAndroidMusicMenu && !r.has_theme)) s.music = r.has_theme ? kAndroidMusicMenu : kAndroidMusicNone;
+    if (s.music == kAndroidMusicPc && r.set.music != kAndroidMusicPc) audio_reset();   // chosen anew: the normaliser from silence
+    g_pause_saver = s.pause_battery_saver;
+    // free_after_minutes: acted on by the Java side (FuriaWallpaperService: a
+    // non-wakeup alarm at screen off, or deep idle first), which then calls
+    // nativeReleaseRenderer.
+    LOGI("settings: received (%s): %s", there ? "files/settings.ini" : "no file: the defaults", s.line().c_str());
+    return s;
+}
+
+// The effects drawn: the settings', then the switches' fx=k=0 (files/prof.txt).
+static FuryEffects effects_of(const Renderer& r, const AndroidSettings& s)
+{
+    FuryEffects fx = s.fx;
+    fx.glitch = s.glitch;
+    for (const std::string& k : r.cfg.fx_off)
+        if (!fx.set(k, false)) LOGE("switches: no effect key %s", k.c_str());
+    return fx;
+}
+
 // The renderer as far as it can go: data, Vulkan, then the record and the models.
 // False while it cannot play (no models, or an error: logged once per try).
 static bool renderer_ready(Renderer& r)
@@ -209,12 +611,20 @@ static bool renderer_ready(Renderer& r)
     if (!r.gpu) {
         if (r.gpu_failed) return false;
         if (!data_files(r.data, err) || !r.env.load(r.data.env, err)) { LOGE("data: %s", err.c_str()); r.gpu_failed = true; return false; }
+        std::string terr;
+        r.has_theme = r.theme.load(r.data.eq, terr);
+        if (!r.has_theme) LOGE("music: no menu theme table (%s): music none", terr.c_str());
+        r.t0 = cpu_ns(CLOCK_MONOTONIC);
         r.cfg = prof_config(g_files);   // before the device: the statistics feature
         if (!r.cfg.text.empty()) LOGI("switches (files/prof.txt): %s", r.cfg.text.c_str());
+        g_saver_forced = r.cfg.saver;
+        g_swap_release = r.cfg.swap_release;
+        if (!r.cfg.swap_release) LOGI("memory: a hidden Engine keeps its swapchain (switch swap_release=0)");
         fury_prof_pipeline_stats = r.cfg.prof && (r.cfg.stats || r.cfg.p_depthclamp);
         const auto t0 = Clock::now();
         if (!r.g.init(true, err)) { LOGE("vulkan: %s", err.c_str()); r.g.destroy(); r.gpu_failed = true; return false; }
         log_device(r.g);
+        cache_open(r);   // before any pipeline (the player's, the present pass's)
         extern bool g_prof_particles_scissor;
         g_prof_particles_scissor = r.cfg.particles_scissor;
         if (r.cfg.prof) prof_install(r.g, g_files, r.cfg);   // before the record's command buffers are recorded
@@ -225,43 +635,53 @@ static bool renderer_ready(Renderer& r)
         r.gpu = true;
         LOGI("vulkan: instance and device in %.1f ms", ms_since(t0));
     }
-    // The models: the default set (Fury) under <external files dir>/models.
-    std::vector<std::string> names;
-    const std::vector<std::wstring> files = fury_models_resolve(fury_wide(g_models), fury_models_default(), &names);
-    if (files.empty()) {
-        LOGI("models: none in %s/%s (push them: android/README.md): the surface stays black", g_models.c_str(),
-             fury_utf8(fury_models_default()[0]).c_str());
+    g_settings_dirty = false;   // read now: a change from here on is applied after
+    r.set = read_settings(r);
+    // The record: the resolution's (wallpaper_main.cpp find_record: 720p if 1080p's is missing).
+    r.rec = r.data.rec;
+    r.spv = r.cfg.spv.empty() ? r.data.spv : g_files + "/" + r.cfg.spv;
+    if (r.set.res == 1080) {
+        if (data_1080(r.data, err)) { r.rec = r.data.rec1080; r.spv = r.data.spv1080; }
+        else { LOGE("data: %s: 720p plays", err.c_str()); err.clear(); }
+    } else if (!r.cfg.spv.empty()) LOGI("record: SPIR-V from %s (switch spv)", r.spv.c_str());
+    ModelSet models = model_set(r.set.models);
+    if (models.files.empty()) {
+        LOGI("models: none in %s: the surface stays black until models come", g_models.c_str());
         return false;
     }
     const auto t0 = Clock::now();
+    fury_time_mark = time_mark;
+    g_time_last = t0;
     std::unique_ptr<Player> player(new Player(r.g));
     std::unique_ptr<FuryScene> scene(new FuryScene);
-    FuryEffects fx;   // the game's ("Default" on Windows); music none: the pin
-    for (const std::string& k : r.cfg.fx_off)
-        if (!fx.set(k, false)) LOGE("switches: no effect key %s", k.c_str());
+    const FuryEffects fx = effects_of(r, r.set);
     scene->set_effects(fx);
     scene->merge_strips(r.cfg.merge);
-    std::string skipped;
     player->drop_dead_depth(r.cfg.depth_drop);
-    const std::string spv = r.cfg.spv.empty() ? r.data.spv : g_files + "/" + r.cfg.spv;
-    if (!r.cfg.spv.empty()) LOGI("record: SPIR-V from %s (switch spv)", spv.c_str());
-    bool ok = player->load(r.data.rec, spv, err, kLiveRing);
-    if (ok) LOGI("record: %s, %u draws, read in %.1f ms", r.data.rec.c_str(), player->draws(), ms_since(t0));
-    ok = ok && scene->load_models(*player, files, names, skipped, err);
-    if (!skipped.empty()) LOGI("models left out: %s", skipped.c_str());
+    player->twin_clear(r.cfg.twin_clear);
+    player->dont_care_loads(r.cfg.dont_care);
+    bool ok = player->load(r.rec, r.spv, err, kLiveRing);
+    if (ok) LOGI("record: %s, %u draws, read in %.1f ms", r.rec.c_str(), player->draws(), ms_since(t0));
+    if (ok) premake(r, *player);
+    ok = ok && load_set(*player, *scene, models, err);
     ok = ok && scene->prepare(*player, player->draws() > FuryScene::kBaseDraws, err);
     if (ok) {
-        std::string list;
-        for (int i = 0; i < scene->clouds(); i++) list += (i ? ", " : "") + std::string(scene->cloud_name(i));
-        LOGI("models: %d of %zu loaded from %s: %s", scene->clouds(), files.size(), g_models.c_str(), list.c_str());
+        if (player->premade()) LOGI("pipelines: %u made ahead; of them %u not asked for by the build: destroyed", player->premade(), player->premade_unused());
+        keys_keep(*player, r.rec, r.spv);
+        log_set("models", models, *scene);
         LOGI("record: %s", player->depth_note().c_str());
+        LOGI("record: %s", player->overwrite_note().c_str());
         LOGI("record: strip runs %s: %s", r.cfg.merge ? "merged" : "not merged (merge=0)", player->merge_note().empty() ? "(none)" : player->merge_note().c_str());
         // The game's roll where the record has every mode; a pinned kind (switches) where it can.
-        scene->set_kind(r.cfg.kind && scene->can_play(r.env, r.cfg.kind) ? r.cfg.kind : scene->can_play(r.env, 0) ? 0 : 3);
-        scene->draw_start_fx(true);
-        scene->logic().set_hold(0.0f);
-        scene->logic().set_morph_wait(0.0f);
-        ok = scene->start(*player, r.env, r.cfg.has_seed ? r.cfg.seed : (uint32_t)cpu_ns(CLOCK_MONOTONIC), err);
+        r.kind = r.cfg.kind && scene->can_play(r.env, r.cfg.kind) ? r.cfg.kind : scene->can_play(r.env, 0) ? 0 : 3;
+        scene->set_kind(r.kind);
+        // As play(): the start effect as [effects] start_effect says; the hold and
+        // the morph wait before start (they count from the first frame).
+        scene->draw_start_fx(fx.start_effect);
+        scene->logic().set_hold(r.set.hold);
+        scene->logic().set_morph_wait(r.set.morph_wait);
+        r.seed = r.cfg.has_seed ? r.cfg.seed : (uint32_t)cpu_ns(CLOCK_MONOTONIC);
+        ok = scene->start(*player, r.env, r.seed, err);
     }
     if (!ok) { LOGE("record: cannot play: %s", err.c_str()); return false; }
     const Image* out = player->output();
@@ -269,7 +689,10 @@ static bool renderer_ready(Renderer& r)
          scene->height(), out->w, out->h, (int)out->fmt, (int)scene->has_fx(), (int)scene->has_start_fx());
     r.player = std::move(player);
     r.scene = std::move(scene);
+    r.model_files = models.files;
+    r.models_gen = g_models_gen;
     r.playing = true;
+    r.gen++;
     if (prof_on()) {
         VkCommandBuffer all[6 + 32];
         const uint32_t n = r.player->frame_commands(all, ~0u);
@@ -277,6 +700,99 @@ static bool renderer_ready(Renderer& r)
     }
     r.last_tick = 0;
     return true;
+}
+
+// The player and scene go (no frame in flight after this); renderer_ready makes them
+// again from the settings.
+static void renderer_unprepare(Renderer& r)
+{
+    vkDeviceWaitIdle(r.g.device);
+    r.scene.reset();
+    r.player.reset();
+    r.playing = false;
+    r.gen++;
+}
+
+// wallpaper_main.cpp play()'s rebuild: the record prepared again with `fx` and the
+// set `want` beside the playing one, which hands over its logic and exposure
+// (FuryScene::adopt) and its targets' contents (Player::adopt_targets); then the
+// old ones go. The fence waited: no frame in flight.
+static bool rebuild(Renderer& r, const FuryEffects& fx, ModelSet& want, std::string& why)
+{
+    fury_time_mark = time_mark;
+    g_time_last = Clock::now();
+    std::unique_ptr<Player> np(new Player(r.g));
+    std::unique_ptr<FuryScene> ns(new FuryScene);
+    ns->set_effects(fx);
+    ns->merge_strips(r.cfg.merge);
+    np->drop_dead_depth(r.cfg.depth_drop);
+    np->twin_clear(r.cfg.twin_clear);
+    np->dont_care_loads(r.cfg.dont_care);
+    if (!np->load(r.rec, r.spv, why, kLiveRing)) return false;
+    premake(r, *np);
+    if (!load_set(*np, *ns, want, why) || !ns->prepare(*np, np->draws() > FuryScene::kBaseDraws, why))
+        return false;
+    keys_keep(*np, r.rec, r.spv);
+    ns->set_kind(r.kind);
+    if (!ns->start(*np, r.env, r.seed, why)) return false;
+    ns->adopt(*r.scene);
+    ns->draw_start_fx(fx.start_effect);
+    if (!np->adopt_targets(*r.player, why)) return false;
+    r.scene = std::move(ns);
+    r.player = std::move(np);
+    r.model_files = want.files;
+    r.models_gen = g_models_gen;
+    r.gen++;
+    if (prof_on()) {
+        VkCommandBuffer all[6 + 32];
+        const uint32_t n = r.player->frame_commands(all, ~0u);
+        prof_roles(all, n, r.scene->instanced(), r.scene->effects().glow);
+    }
+    return true;
+}
+
+// settings.ini changed, between frames (the fence waited), as play() takes the
+// settings window's Apply (take_request): the effects in place
+// (FuryScene::update_effects), a shape key or a new model set by rebuild, the
+// hold and the morph wait in place; another resolution: the record prepared anew
+// (play() ends and the caller plays the other record), in this same frame.
+static void apply_settings(Renderer& r)
+{
+    const auto t0 = Clock::now();
+    const AndroidSettings s = read_settings(r);
+    const int res = s.res == 1080 ? 1080 : 720;
+    if (res != r.scene->height() && (res == 720 || r.rec != r.data.rec1080)) {
+        renderer_unprepare(r);
+        LOGI("settings: resolution %dp: the record prepared anew", res);
+        return;
+    }
+    ModelSet want = model_set(s.models);
+    const FuryEffects fx = effects_of(r, s);
+    // An empty want (no model at all under the root): the set playing is kept
+    // (Windows would end play() and wait for models). The same paths with files
+    // changed under them (g_models_gen): loaded again.
+    const bool new_models = !want.files.empty() && (want.files != r.model_files || r.models_gen != g_models_gen);
+    const bool shape = FuryScene::shape_differs(fx, r.scene->effects()) || new_models;
+    const bool new_colours = fx.colours != r.scene->effects().colours;
+    std::string why;
+    if (!shape) r.scene->update_effects(fx);
+    else if (!rebuild(r, fx, want, why)) {
+        renderer_unprepare(r);
+        LOGE("settings: applied by a new scene: FAILED (%s), preparing anew (%.1f ms)", why.c_str(), ms_since(t0));
+        return;
+    }
+    r.scene->draw_start_fx(fx.start_effect);
+    if (r.scene->logic().hold() != s.hold) r.scene->logic().set_hold(s.hold);
+    if (r.scene->logic().morph_wait() != s.morph_wait) r.scene->logic().set_morph_wait(s.morph_wait);
+    r.set = s;
+    LOGI("settings: applied %s (%.1f ms)", shape ? "by a new player and scene" : "in place", ms_since(t0));
+    if (new_models) log_set("models applied", want, *r.scene);
+    if (new_colours) {
+        const float* pc = r.scene->logic().particle_colour();
+        const float* rc = r.scene->logic().ramp_colour();
+        LOGI("settings: colours applied: %s (particle %.9g %.9g %.9g, ramp %.9g %.9g %.9g)", fx.colours.spec().c_str(), pc[0], pc[1], pc[2],
+             rc[0], rc[1], rc[2]);
+    }
 }
 
 static void renderer_destroy()
@@ -289,6 +805,7 @@ static void renderer_destroy()
         r.scene.reset();
         r.player.reset();
         vkDestroyFence(r.g.device, r.fence, nullptr);
+        cache_close(r, "the renderer destroyed");
         prof_uninstall(r.g);
         r.g.destroy();
     }
@@ -314,6 +831,7 @@ struct Present {
     VkCommandPool pool = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> cmds;   // per image, recorded once: the present pass (or black)
     const Image* drawn = nullptr;        // the output the commands sample (null: black)
+    uint64_t gen = 0;                    // Renderer::gen they were made for
     VkSampler sampler = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -337,6 +855,14 @@ struct Engine {
     // The render thread's own:
     Present p;
     long long drawn = 0;
+    long long surf_drawn = 0;            // frames drawn to this surface
+    unsigned redraw_seen = 0;            // g_redraw at the last frame drawn
+    // A return to visible: CLOCK_MONOTONIC ns of the visibility callback (0: none
+    // pending), logged with the first frame presented after it.
+    std::atomic<int64_t> shown_ns{ 0 };
+    // Under g_gpu: made anew since the last frame presented: the swapchain (released
+    // while hidden), the whole renderer (released).
+    bool chain_released = false, renderer_released = false;
     // The rate log's window: the fence wait (the previous frame's GPU work still
     // running), the acquire, frames that missed their 1/60 s slot.
     double fence_ms = 0, fence_max = 0, acq_ms = 0, acq_max = 0;
@@ -465,7 +991,7 @@ static bool make_pass(Gpu& g, Present& p, const Image& out)
     gi.stageCount = 2; gi.pStages = st; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp;
     gi.pRasterizationState = &rs; gi.pMultisampleState = &ms; gi.pColorBlendState = &cb; gi.pDynamicState = &ds;
     gi.layout = p.layout;
-    const VkResult r = vs && fs ? vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &gi, nullptr, &p.pipe) : VK_ERROR_UNKNOWN;
+    const VkResult r = vs && fs ? vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &gi, nullptr, &p.pipe) : VK_ERROR_UNKNOWN;
     if (vs) vkDestroyShaderModule(g.device, vs, nullptr);
     if (fs) vkDestroyShaderModule(g.device, fs, nullptr);
     return r == VK_SUCCESS;
@@ -532,6 +1058,7 @@ static bool make_chain(Renderer& r, Engine& e, const Image* out)
     if (out && !make_pass(g, p, *out)) { LOGE("surface: engine %d: the present pass cannot be made", e.id); return false; }
     if (out) present_map(p, out->w, out->h);
     p.drawn = out;
+    p.gen = r.gen;
 
     VkCommandPoolCreateInfo pci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pci.queueFamilyIndex = g.family;
@@ -601,11 +1128,24 @@ enum FrameResult { kDrawn, kHold, kRetry };
 
 static FrameResult frame(Engine& e, bool resized)
 {
-    if (!g_r) { g_r = new Renderer; g_live_renderers++; }
+    if (!g_r) {
+        g_r = new Renderer;
+        g_live_renderers++;
+        if (g_renderer_released) g_rebuild_t0 = Clock::now();
+    }
     Renderer& r = *g_r;
-    const bool playing = renderer_ready(r);
+    bool playing = renderer_ready(r);
+    if (playing && g_renderer_released) {
+        g_renderer_released = false;
+        LOGI("memory: renderer rebuilt in %.1f ms", ms_since(g_rebuild_t0));
+    }
     if (!r.gpu) return kHold;
     Gpu& g = r.g;
+    if (playing && g_settings_dirty.exchange(false)) {   // the settings screen wrote settings.ini
+        vkWaitForFences(g.device, 1, &r.fence, VK_TRUE, UINT64_MAX);
+        apply_settings(r);
+        playing = renderer_ready(r);
+    }
     Present& p = e.p;
     if (!p.surface) {
         VkAndroidSurfaceCreateInfoKHR sci{ VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR };
@@ -617,7 +1157,7 @@ static FrameResult frame(Engine& e, bool resized)
         if (!ok) { LOGE("surface: engine %d: the queue cannot present to it", e.id); return kHold; }
     }
     const Image* out = playing ? r.player->output() : nullptr;
-    if (!p.chain || resized || p.drawn != out) {
+    if (!p.chain || resized || p.drawn != out || p.gen != r.gen) {
         destroy_chain(g, p);
         if (!make_chain(r, e, out)) { destroy_chain(g, p); LOGE("surface: engine %d: no swapchain", e.id); return kRetry; }
     }
@@ -640,16 +1180,27 @@ static FrameResult frame(Engine& e, bool resized)
     const uint32_t head = ncmds;
     ncmds = 0;
     if (playing) {
-        // As furia-lwp.exe's frame (wallpaper_main.cpp play()), music none: the
-        // game's timer once a frame, then the widget's update with its frame dt.
+        // As furia-lwp.exe's frame (wallpaper_main.cpp play()): the game's timer
+        // once a frame, the sound system's bands (the menu theme at the time since
+        // the start, through the normaliser with this frame's dt; or none: every
+        // band at Music Pulse Base), then the widget's update with its frame dt.
         FuryScene& s = *r.scene;
         const int64_t now = cpu_ns(CLOCK_MONOTONIC);
         s.logic().set_fps(60);
         if (r.last_tick) r.clock.tick(now - r.last_tick, 1e9);
         else r.clock.tick_dt(1.0f / 60.0f);
         r.last_tick = now;
-        s.logic().set_bands(nullptr);   // music none: every band at Music Pulse Base
-        s.show_fx(r.cfg.glitch);
+        float bands[16];
+        if (s.effects().music && r.set.music == kAndroidMusicMenu && r.has_theme) {
+            r.theme.bands((double)(now - r.t0) / 1e9, r.clock.frame_dt(), bands);
+            s.logic().set_bands(bands);
+        } else if (s.effects().music && r.set.music == kAndroidMusicPc) {
+            // The phone's output (furia_audio.h), as play()'s LoopbackBands::bands:
+            // silence through the normaliser while nothing is captured.
+            audio_bands(now, r.clock.frame_dt(), r.set.pc_response, bands);
+            s.logic().set_bands(bands);
+        } else s.logic().set_bands(nullptr);
+        s.show_fx(r.set.glitch && r.cfg.glitch);
         s.frame(r.clock.t(), r.clock.frame_dt());
         if (!r.cfg.present_only) ncmds = s.commands(*r.player, cmds);
         const FuryBackdrop& L = s.logic();
@@ -693,6 +1244,14 @@ static FrameResult frame(Engine& e, bool resized)
     }
     e.drawn++;
     if (e.drawn == 1) LOGI("frame: engine %d: first frame presented", e.id);
+    if (const int64_t sn = e.shown_ns.exchange(0)) {
+        const char* what = e.renderer_released ? "renderer released while hidden, rebuilt"
+                         : e.chain_released ? "swapchain released while hidden, made anew"
+                         : e.surf_drawn == 0 ? "a new surface" : "swapchain kept";
+        LOGI("frame: engine %d: shown again: first frame presented %.1f ms after the visibility callback (%s)", e.id,
+             (cpu_ns(CLOCK_MONOTONIC) - sn) / 1e6, what);
+    }
+    e.chain_released = e.renderer_released = false;
     return kDrawn;
 }
 
@@ -720,16 +1279,52 @@ static void render_thread(Engine* ep)
     int64_t tcpu0 = cpu_ns(CLOCK_THREAD_CPUTIME_ID), pcpu0 = cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
     bool waited = false;
     auto paused_at = Clock::now();
+    // Battery saver (g_reg held): held once this surface has drawn ~2 s and shows
+    // a frame that has every settings change in it (a resize still draws).
+    // A surface new to the saver draws kSaverWarmup frames (~2 s) first, so the
+    // picture kept is a formed one, not the dark opening.
+    constexpr long long kSaverWarmup = 120;
+    auto saver = [&] { return saver_holds() && e.surf_drawn >= kSaverWarmup && !e.resized && e.redraw_seen == g_redraw.load(); };
     for (;;) {
         bool resized = false;
         {
             std::unique_lock<std::mutex> l(g_reg);
-            auto go = [&] { return e.quit || (e.visible && g_active == &e && !e.hold); };
+            auto go = [&] { return e.quit || (e.visible && g_active == &e && !e.hold && !saver()); };
             if (!go()) {
                 waited = true;
                 paused_at = Clock::now();
                 LOGI("thread: engine %d: waiting (%s) after %lld frames", e.id,
-                     !e.visible ? "not visible" : e.hold ? "nothing to play" : "another engine draws", e.drawn);
+                     !e.visible ? "not visible" : e.hold ? "nothing to play" : g_active != &e ? "another engine draws"
+                                                                                           : "battery saver: the last frame kept",
+                     e.drawn);
+                // Hidden: the pipeline cache saved if it grew (furia_lwp.cpp cache_*):
+                // its data fetched under g_gpu, the file written after (g_reg let go
+                // first: nothing takes g_gpu while holding g_reg).
+                if (!e.visible && !e.quit) {
+                    l.unlock();
+                    std::vector<uint8_t> data;
+                    {
+                        std::lock_guard<std::mutex> gl(g_gpu);
+                        if (g_r && g_r->gpu) data = cache_fetch(*g_r);
+                    }
+                    cache_write(data, "an engine hidden");
+                    l.lock();
+                }
+                // Hidden: the swapchain released after kSwapReleaseAfter (its images
+                // are the memory; the surface stays), made anew by the frame shown.
+                if (!e.visible && !e.quit && g_swap_release && !e.cv.wait_for(l, kSwapReleaseAfter, go)) {
+                    l.unlock();
+                    bool released = false;
+                    {
+                        std::lock_guard<std::mutex> gl(g_gpu);
+                        if (g_r && g_r->gpu && e.p.chain) {
+                            destroy_chain(g_r->g, e.p);
+                            e.chain_released = released = true;
+                        }
+                    }
+                    if (released) LOGI("memory: engine %d: swapchain released after %.0f s hidden", e.id, ms_since(paused_at) / 1000.0);
+                    l.lock();
+                }
                 e.cv.wait(l, go);
             }
             if (e.quit) break;
@@ -746,10 +1341,12 @@ static void render_thread(Engine* ep)
             e.n_static = e.n_morph = e.n_dynamic = e.n_fx = e.n_start = 0;
         }
         FrameResult fr;
+        const unsigned redraw = g_redraw.load();
         {
             std::lock_guard<std::mutex> gl(g_gpu);
             fr = frame(e, resized);
         }
+        if (fr == kDrawn) { e.surf_drawn++; e.redraw_seen = redraw; }
         if (fr == kHold) {
             std::lock_guard<std::mutex> l(g_reg);
             e.hold = true;
@@ -764,7 +1361,7 @@ static void render_thread(Engine* ep)
         if (win_ms >= 5000.0) {
             const int64_t t = cpu_ns(CLOCK_THREAD_CPUTIME_ID), pc = cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
             const long long n = std::max(1LL, e.drawn - frames0);
-            const bool rate = !g_r || g_r->cfg.rate;   // written once, before the first frame
+            const bool rate = g_r && g_r->cfg.rate;   // written once, before the first frame (switch rate=1)
             if (rate)
                 LOGI("rate: engine %d: %lld frames in %.3f s = %.2f fps; CPU (of one core) render thread %.1f%%, process %.1f%%; "
                      "fence wait mean %.2f max %.2f ms, acquire mean %.2f max %.2f ms, slots missed %d; shots (frames) static %lld "
@@ -785,7 +1382,7 @@ static void render_thread(Engine* ep)
         const auto now = Clock::now();
         if (next < now - period) { next = now; e.late++; }
         std::unique_lock<std::mutex> l(g_reg);
-        e.cv.wait_until(l, next, [&] { return e.quit || !e.visible || g_active != &e || e.resized; });
+        e.cv.wait_until(l, next, [&] { return e.quit || !e.visible || g_active != &e || e.resized || saver(); });
     }
     stop_surface(e);
     LOGI("thread: engine %d: render thread ends after %lld frames", e.id, e.drawn);
@@ -829,7 +1426,7 @@ static void stop_thread(Engine& e)
 
 extern "C" {
 
-JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeInit(JNIEnv* env, jclass, jobject assets, jstring files, jstring ext,
+JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeInit(JNIEnv* env, jclass, jobject assets, jstring files, jstring models,
                                                                         jstring stamp)
 {
     auto str = [&](jstring s) {
@@ -843,11 +1440,134 @@ JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeInit(JNIEnv* e
     g_assets_ref = env->NewGlobalRef(assets);
     g_assets = AAssetManager_fromJava(env, g_assets_ref);
     g_files = str(files);
-    g_models = str(ext) + "/models";
+    g_models = str(models);
     g_stamp = str(stamp);
     if (void* m = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL))
         s_set_frame_rate = (void (*)(ANativeWindow*, float, int8_t))dlsym(m, "ANativeWindow_setFrameRate");
+    AndroidSettings st;
+    android_settings_load(settings_path(), st);
+    g_pause_saver = st.pause_battery_saver;
     LOGI("service: created (pid %d); files %s, models %s, APK stamp %s", (int)getpid(), g_files.c_str(), g_models.c_str(), g_stamp.c_str());
+}
+
+// Every Engine looks again: settings changed, or the battery saver let go.
+static void wake_engines()
+{
+    std::lock_guard<std::mutex> l(g_reg);
+    for (Engine* x : g_engines) { x->hold = false; x->cv.notify_all(); }
+}
+
+// The settings screen wrote settings.ini (the same process: the screen and the
+// service are one app).
+JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeSettingsChanged(JNIEnv*, jclass)
+{
+    if (g_files.empty()) return;   // no wallpaper in this process: read when it starts
+    AndroidSettings st;
+    android_settings_load(settings_path(), st);
+    g_pause_saver = st.pause_battery_saver;
+    g_settings_dirty = true;
+    g_redraw++;
+    LOGI("settings: changed by the settings screen: applied before the next frame drawn");
+    wake_engines();
+}
+
+// The model root (ModelFolder.java) is `root` now; `changed`: files under it changed
+// (a sync). Applied as a settings change, before the next frame drawn. Called from
+// the Java side's background thread (it waits for g_gpu, i.e. a frame or a prepare).
+JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeModelsChanged(JNIEnv* env, jclass, jstring root, jboolean changed)
+{
+    const char* c = root ? env->GetStringUTFChars(root, nullptr) : nullptr;
+    const std::string r = c ? c : "";
+    if (c) env->ReleaseStringUTFChars(root, c);
+    {
+        std::lock_guard<std::mutex> gl(g_gpu);
+        g_models = r;
+        if (changed) g_models_gen++;
+    }
+    if (g_files.empty()) return;   // no wallpaper in this process: nativeInit gives the root
+    g_settings_dirty = true;
+    g_redraw++;
+    LOGI("models: root %s%s: applied before the next frame drawn", r.c_str(), changed ? ", files changed" : "");
+    wake_engines();
+}
+
+// The Visualizer's snapshots (AudioCapture.java, its listener thread): furia_audio.h.
+JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeAudioSnapshot(JNIEnv* env, jclass, jbyteArray wave, jint rate_mhz)
+{
+    if (!wave) return;
+    const jsize n = env->GetArrayLength(wave);
+    jbyte* b = env->GetByteArrayElements(wave, nullptr);
+    if (!b) return;
+    audio_snapshot((const uint8_t*)b, (int)n, (int)rate_mhz, cpu_ns(CLOCK_MONOTONIC));
+    env->ReleaseByteArrayElements(wave, b, JNI_ABORT);
+}
+
+JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeAudioCapturing(JNIEnv*, jclass, jboolean on, jint size, jint rate_mhz,
+                                                                                 jint capture_mhz)
+{
+    audio_capturing(on);
+    if (on) LOGI("audio: capture on: Visualizer on the output mix, %d samples at %.1f Hz, %.2f snapshots a second", (int)size,
+                 rate_mhz / 1000.0, capture_mhz / 1000.0);
+    else LOGI("audio: capture off (%lld snapshots so far)", audio_snapshots());
+}
+
+// Releases the whole renderer (FuriaWallpaperService: deep idle, or the screen off
+// for [android] free_after_minutes): every Engine's swapchain and surface, the player
+// and scene, the device and instance; the process, the Engines and their (parked)
+// render threads stay. The next frame of a visible Engine builds it again as at the
+// start (renderer_ready, the start effect). Refused while an Engine is visible.
+// Under g_gpu (no frame in flight then: the threads draw under it), with g_reg nested
+// for the Engines (nothing takes g_gpu while holding g_reg).
+JNIEXPORT jboolean JNICALL Java_furia_lwp_FuriaWallpaperService_nativeReleaseRenderer(JNIEnv* env, jclass, jstring why)
+{
+    const char* c = why ? env->GetStringUTFChars(why, nullptr) : nullptr;
+    const std::string w = c ? c : "";
+    if (c) env->ReleaseStringUTFChars(why, c);
+    const auto t0 = Clock::now();
+    std::lock_guard<std::mutex> gl(g_gpu);
+    if (!g_r) { LOGI("memory: release (%s): no renderer", w.c_str()); return JNI_FALSE; }
+    {
+        std::lock_guard<std::mutex> l(g_reg);
+        for (Engine* x : g_engines)
+            if (x->visible) { LOGI("memory: release (%s) refused: engine %d is visible", w.c_str(), x->id); return JNI_FALSE; }
+        Renderer& r = *g_r;
+        if (r.gpu) {
+            vkDeviceWaitIdle(r.g.device);
+            for (Engine* x : g_engines) {
+                destroy_chain(r.g, x->p);
+                if (x->p.surface) { vkDestroySurfaceKHR(r.g.instance, x->p.surface, nullptr); g_live_surfaces--; }
+                x->p = Present();
+                x->renderer_released = true;
+                x->hold = false;
+            }
+        }
+    }
+    Renderer& r = *g_r;
+    const long long frames = r.frames;
+    if (r.gpu) {
+        r.scene.reset();
+        r.player.reset();
+        vkDestroyFence(r.g.device, r.fence, nullptr);
+        cache_close(r, "the renderer released");
+        prof_uninstall(r.g);
+        r.g.destroy();
+    }
+    delete g_r;
+    g_r = nullptr;
+    g_live_renderers--;
+    g_renderer_released = true;
+    LOGI("memory: renderer released (%s) after %lld frames, in %.1f ms", w.c_str(), frames, ms_since(t0));
+    log_live("after the release");
+    return JNI_TRUE;
+}
+
+// PowerManager.isPowerSaveMode, at the service's start and on each change.
+JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativePowerSave(JNIEnv*, jclass, jboolean on)
+{
+    g_power_save = on;
+    LOGI("battery saver %s (pause in battery saver %s): %s", on ? "on" : "off", g_pause_saver ? "on" : "off",
+         saver_holds() ? "no frame drawn, the last one kept" : "drawing");
+    wake_engines();
 }
 
 JNIEXPORT jlong JNICALL Java_furia_lwp_FuriaWallpaperService_nativeCreate(JNIEnv*, jclass, jboolean preview)
@@ -870,6 +1590,7 @@ JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeSurfaceCreated
     std::lock_guard<std::mutex> l(g_reg);
     LOGI("engine %d: surface created %dx%d", e.id, ANativeWindow_getWidth(e.win), ANativeWindow_getHeight(e.win));
     e.quit = false; e.hold = false; e.resized = false;
+    e.surf_drawn = 0;
     e.running = true;
     g_live_threads++;
     e.th = std::thread(render_thread, &e);
@@ -905,6 +1626,7 @@ JNIEXPORT void JNICALL Java_furia_lwp_FuriaWallpaperService_nativeVisibility(JNI
     std::lock_guard<std::mutex> l(g_reg);
     LOGI("engine %d: %s at frame %lld", e.id, visible ? "visible" : "hidden: paused", e.drawn);
     e.visible = visible;
+    e.shown_ns = visible ? cpu_ns(CLOCK_MONOTONIC) : 0;
     e.hold = false;   // shown again: look for models again
     pick_active(visible ? &e : nullptr);
     e.cv.notify_all();

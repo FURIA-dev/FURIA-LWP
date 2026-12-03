@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark, before Android 12: the platform's light holo blue (values/colors.xml). -->
+<resources>
+    <color name="furia_accent">@android:color/holo_blue_light</color>
+</resources>

@@ -178,7 +178,7 @@ What the scripts are: `background_logic.md` "Sub-effect scripts".
   an image of the pass; anything else ends the pass first. Same draws, state
   and order; only the boundaries (End, the full barrier, Begin) go. stderr /
   logcat give what merged and where else the rule would hold.
-- **A depth test that cannot fail** (12-04; `Player::drop_dead_depth`, live
+- **A depth test that cannot fail** (12-03; `Player::drop_dead_depth`, live
   path; `fury_frames --keep-depth`, Android `depth_drop=0`): a draw is drawn
   without its depth attachment when the image holds its clear value 1.0 (a
   whole depth clear to 1.0, no drawn draw has written depth since), the draw
@@ -186,6 +186,37 @@ What the scripts are: `background_logic.md` "Sub-effect scripts".
   fragment the clip keeps passes. Draw 1 at both sizes (its variants share
   its render state). 12 hash sets identical; Fold6 dynamic mode 5 draw 1
   29.1 → 16.6 ms; GTX 1660 Ti within noise.
+- **Conversions without a load** (12-03, `Player::ms_run`): a colour twin /
+  grid conversion overwrites every sample of its destination (full-image
+  triangle, no blend, mask RGBA, a plain Load, per sample to the twin), so
+  its load is DONT_CARE; depth conversions keep LOAD. 12 hash sets identical.
+- **Build time** (12-03): `draw_info` / `bound` answer from an index per
+  draw marker built in one walk (cleared with `rec_`); `FuryClouds::
+  load_files` decodes on up to 8 threads and takes results in file order;
+  `Player::premake(keys)` makes a previous build's pipelines on threads
+  (`make_pipeline` / `make_ms_pipeline` read only), joined before
+  `build()`, which finds them by key and destroys the unasked. Timing
+  hook `fury_time_*` (`FURY_TIME_LOG`). 12 hash sets identical.
+- **Draws without a load, twin cleared with its target** (12-03,
+  `Player::dont_care_loads`, `twin_clear`): a draw that begins its pass and
+  overwrites every sample loads DONT_CARE, proven per draw at prepare
+  (no blend, mask RGBA, no test, no kill, scissor and viewport over the
+  area, no texture of the pass, the position evaluated to one rectangle
+  covering the area; `fixed_geometry` for per-frame draws the scene only
+  feeds fragment constants). Rejected: blended, RGB-masked, partial quads,
+  meshes (the offline `tools/overwrite_check.py` proves two of them full),
+  draws whose geometry the scene writes. A colour target cleared just
+  before an antialiased draw gets its twin cleared with it (720p draw 1).
+  12 hash sets identical; GTX 1660 Ti 0.94 -> 0.91 ms.
+- **Optimised SPIR-V** (12-03): `data/*.spv` are the records' containers
+  through `tools/spv_opt.py --recipe exact` (`make_data.py`; SPIRV-Tools
+  v2026.4). The recipe computes no float: inlining, store forwarding, SSA,
+  unrolling, scalar replacement, dead code, our integer-only fold of the
+  unrolled indices; never `-O` or a folding / simplifying pass (they
+  reassociate floats unless NoContraction). 12 hash sets identical on the
+  GTX 1660 Ti, no gain there; on Adreno 750 the vertex programs of modes 5,
+  9, 10 went from ~26 ms to static's cost. The capture records keep their
+  own unoptimised `.spv`: the fx / start / mode suites do not cover `data/`.
 
 ## The particle draw (instanced, 11-26)
 

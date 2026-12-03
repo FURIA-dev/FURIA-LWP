@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The live wallpaper's metadata (no settings activity yet). -->
+<!-- The live wallpaper's metadata: the preview's settings button opens SettingsActivity. -->
 <wallpaper xmlns:android="http://schemas.android.com/apk/res/android"
-    android:description="@string/description" />
+    android:description="@string/description"
+    android:settingsActivity="furia.lwp.SettingsActivity" />

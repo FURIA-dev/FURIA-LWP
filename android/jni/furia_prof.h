@@ -3,7 +3,7 @@
 // Switches: <files dir>/prof.txt, key=value a line, read when the renderer is made
 // (each time the wallpaper is set up after the last Engine went):
 //   prof=1          timestamps and counters (below); tables every 5 s
-//   rate=0          no 5 s rate line (default 1)
+//   rate=1          the 5 s rate line (fps, CPU, fence and acquire waits; default off)
 //   kind=N          FuryScene::set_kind: 0 the game's roll (default), 1 morph,
 //                   2 dynamic, 3 static
 //   glitch=0        the backdrop's scripts not drawn (FuryScene::show_fx(false))
@@ -18,6 +18,16 @@
 //   merge=0         each strip run a pass a draw (FuryScene::merge_strips(false)),
 //                   as before 12-03: the A/B of the merge
 //   depth_drop=0    draw 1 keeps its depth attachment (Player::drop_dead_depth(false))
+//   twin_clear=0    a cleared target's twin made and converted at its first
+//                   antialiased draw (draw 1 at 720p), as before 12-04
+//                   (Player::twin_clear(false))
+//   dont_care=0     every draw loads its target (Player::dont_care_loads(false)),
+//                   as before 12-04
+//   pipeline_cache=0  no pipeline cache: none read, none written (furia_lwp.cpp);
+//                   the cold build's time without it
+//   premake=0       no pipelines made ahead on several threads from the last
+//                   build's keys (files/pipeline_keys.bin): the build makes them
+//                   one by one, as before 0.7 (Player::premake)
 //   The particle draw (the instanced pipelines: an instance-rate binding), with
 //   prof=1, experiments that change pixels:
 //   p_nocolor=1     colour writes masked (the fragment program still runs)
@@ -36,6 +46,9 @@
 //                   fragment invocations, primitives in and out of the clipper
 //   split_submit=1  the frame's command buffers in a batch without the swapchain
 //                   image's wait; only the present pass waits for the image
+//   saver=1         the battery saver taken as on (the system's setting cannot be
+//                   changed in a test): with [android] pause_battery_saver=1, no
+//                   frame after the first ~2 s (120 frames)
 //
 // prof=1: the global vk* entry points the player records with (vk.h) are wrapped
 // before the record is prepared. Every render pass end and every transfer command
@@ -59,9 +72,12 @@
 #include <vector>
 
 struct ProfConfig {
-    bool prof = false, rate = true, glitch = true, present_only = false, split_submit = false;
+    bool prof = false, rate = false, glitch = true, present_only = false, split_submit = false, saver = false;
     int kind = 0;
-    bool has_seed = false, particles_scissor = false, merge = true, depth_drop = true;
+    bool has_seed = false, particles_scissor = false, merge = true, depth_drop = true, twin_clear = true, dont_care = true;
+    bool pipeline_cache = true;   // pipeline_cache=0: none read or written (furia_lwp.cpp)
+    bool premake = true;          // premake=0: the pipelines made one by one by the build (furia_lwp.cpp)
+    bool swap_release = true;   // swap_release=0: a hidden Engine keeps its swapchain (furia_lwp.cpp render_thread)
     bool p_nocolor = false, p_flatfs = false, p_nodepthtest = false, p_collapse = false, stats = false, p_depthclamp = false;
     int p_prog = -1;
     std::string spv;   // spv=<file>: the .spv container read from <files dir>/<file> in place of data/'s

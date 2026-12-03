@@ -167,7 +167,9 @@ bool FuryScene::load_models(Player& player, const std::vector<std::wstring>& fil
     if (!clouds_->load_files(files, names, skipped, err)) { clouds_.reset(); return false; }
     models_ = (int)clouds_->points.size();
     logic_.set_models(models_);
-    return instance_clouds(player, "the model set", err);
+    const bool ok = instance_clouds(player, "the model set", err);
+    if (fury_time_on()) fury_time_stage("scene: clouds given to draw 1 (the record's pair found)");
+    return ok;
 }
 
 void FuryScene::set_clouds(int a, int b)
@@ -437,6 +439,12 @@ bool FuryScene::prepare(Player& player, bool fx, std::string& err)
         for (const Alts* a : { &bd_, &st_ })
             if (a->strips.draw) runs.push_back({ a->strips.draw, a->strips.draw + kFxStrips - 1 });
     player.merge_runs(runs);
+    // The per-frame draws whose vertices and vertex constants this scene never
+    // writes (their fragment constants only: the trail's fc2, the gate's, the
+    // resolve's): Player::dont_care_loads may prove them from the recording, and
+    // their patches then carry no vs or verts.
+    player.fixed_geometry({ at(2), at(22), at(25) });
+    if (fury_time_on()) fury_time_stage("scene: prepare: the layout read");
     if (!player.prepare(at(kDraws) + start_extra_, err, per_frame, carry, segments, reads)) return false;
     bd_mask_ = st_mask_ = 0;
     fx_mask_ = main_bit_;   // the frame's own draws, before any step
@@ -466,6 +474,7 @@ bool FuryScene::prepare(Player& player, bool fx, std::string& err)
 
     }
     cur_particles_ = var_patch_[0];
+    if (fury_time_on()) fury_time_stage("scene: prepared (draw 1's variants)");
     return true;
 }
 
@@ -646,6 +655,7 @@ bool FuryScene::start(Player& player, const FuryEnv& env, uint32_t seed, std::st
     expo_.reset(adapted0_);
     logic_.force_kind(kind_);
     logic_.start(env, seed, height_);
+    if (fury_time_on()) fury_time_stage("scene: started (patches checked, the band's phase found, the logic started)");
     return true;
 }
 

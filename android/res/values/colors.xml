@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The widgets' accent: the system's. Android 12+ (values-v31): the device's dynamic accent
+     (Material You); before: the platform's own blue (holo), darker on light, lighter on dark. -->
+<resources>
+    <color name="furia_accent">@android:color/holo_blue_dark</color>
+</resources>

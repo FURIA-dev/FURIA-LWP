@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+, light: the system's dynamic accent, as the platform's Material You themes use it. -->
+<resources>
+    <color name="furia_accent">@android:color/system_accent1_600</color>
+</resources>

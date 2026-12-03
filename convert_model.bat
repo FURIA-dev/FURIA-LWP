@@ -1,5 +1,5 @@
 @echo off
-rem Drop a model (.fbx, .obj, .pmx) onto this file. A pose: see convert_model.py --help.
+rem Drop a model (.fbx, .obj, .stl, .pmx) onto this file. A pose: see convert_model.py --help.
 setlocal
 set FURY_CONVERT_PAUSE=1
 where py >nul 2>nul && (py -3 "%~dp0convert_model.py" %* & goto :eof)

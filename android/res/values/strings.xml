@@ -1,4 +1,157 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Every text of the app (English; a values-xx/ folder translates). The (i) texts follow
+     the option table of docs/USER_GUIDE.md, adapted to the phone. -->
 <resources>
+    <string name="app_name">FURIA-LWP</string>
     <string name="description">WipEout HD Fury\'s menu backdrop</string>
+    <string name="settings_title">FURIA-LWP settings</string>
+    <string name="info">About this setting</string>
+    <string name="ok">OK</string>
+    <string name="cancel">Cancel</string>
+
+    <!-- Wallpaper -->
+    <string name="sec_wallpaper">Wallpaper</string>
+    <string name="set_wallpaper">Set as wallpaper</string>
+    <string name="wallpaper_current">FURIA-LWP is your current wallpaper.</string>
+    <string name="wallpaper_current_lock">FURIA-LWP is your current home and lock screen wallpaper.</string>
+    <string name="wallpaper_not_current">FURIA-LWP is not your wallpaper now.</string>
+    <string name="wallpaper_no_preview">This phone offers no live wallpaper preview. Pick FURIA-LWP in the system\'s wallpaper settings, or in Google\'s Wallpapers app.</string>
+    <string name="info_set_wallpaper">Opens the live wallpaper preview of FURIA-LWP; set it from there. On phones whose wallpaper picker lists no live wallpapers (Samsung One UI), this is the way in.</string>
+    <string name="show_icon">Show app icon</string>
+    <string name="info_show_icon">Off hides FURIA-LWP from the app list (it may take a moment to go). This works only on Android 9 and older: since Android 10 the launcher shows an icon for any app that declares a permission, whether or not it is granted or used, and FURIA-LWP declares the audio recording permission for \"Audio playing on this phone\". These settings stay reachable from the live wallpaper preview\'s settings button, and from the app\'s page in the system settings where the phone offers that link; turn this switch back on there to bring the icon back.</string>
+    <string name="show_icon_note">Hiding works only on Android 9 and older: since Android 10 the launcher shows an icon for any app that declares a permission, whether or not it is granted or used.</string>
+    <string name="pause_saver">Pause in battery saver</string>
+    <string name="info_pause_saver">Off by default. On: while the battery saver is on, the wallpaper shows a still picture (it plays about 2 seconds, then stops drawing and keeps that frame). It pauses whenever it is not visible anyway.</string>
+
+    <string name="free_after">Free memory when the screen is off for</string>
+    <string name="free_5">5 minutes</string>
+    <string name="free_10">10 minutes</string>
+    <string name="free_15">15 minutes</string>
+    <string name="free_30">30 minutes</string>
+    <string name="free_45">45 minutes</string>
+    <string name="free_60">60 minutes</string>
+    <string name="info_free_after">After the screen has been off this long, or as soon as the phone enters deep sleep if that comes first, the wallpaper releases its graphics memory (about 400 MB). When the screen comes back it reloads in about a second and starts again with its opening effect. Shorter frees memory sooner; longer avoids reloads.</string>
+
+    <!-- Display -->
+    <string name="sec_display">Display</string>
+    <string name="resolution">Resolution</string>
+    <string name="res_720">720p</string>
+    <string name="res_1080">1080p</string>
+    <string name="info_resolution">720p includes the game\'s 2x anti-aliasing; 1080p has none, as in the game. A change prepares the backdrop anew when you return to it (a short pause).</string>
+    <string name="glitch">Glitch effect</string>
+    <string name="info_glitch">The backdrop\'s random distortion passes.</string>
+    <string name="start_effect">Start effect</string>
+    <string name="info_start_effect">The glitch the game plays once when the menu opens.</string>
+
+    <!-- Music -->
+    <string name="sec_music">Music reaction</string>
+    <string name="music">React to music</string>
+    <string name="info_music">Master switch for the music reaction. Off is the same as the source \"none\".</string>
+    <string name="music_source">Music source</string>
+    <string name="music_menu">Menu theme</string>
+    <string name="music_none">None</string>
+    <string name="music_phone">Audio playing on this phone</string>
+    <string name="audio_popup">The backdrop reacts to whatever this phone is playing (music, video, games) instead of the built-in menu theme.\n\nAndroid only allows an app to read the phone\'s audio output if it holds the \"Record audio\" permission, which Android may label \"Microphone\". There is no narrower permission.\n\nThe wallpaper only reads short level and frequency snapshots of the output mix, and only while it is visible and something is playing. It does not use the microphone, cannot hear calls or your surroundings, and nothing is recorded, stored or sent anywhere. The app has no internet access.</string>
+    <string name="audio_request">Request permission</string>
+    <string name="pc_response">Phone audio response</string>
+    <string name="info_pc_response">Phone audio only. 1.0 is the game\'s response; higher calms dense music.</string>
+    <string name="audio_denied">Permission denied by the user. To restore the option, reset the permission setting in the system settings.</string>
+    <string name="info_music_source">Menu theme: reacts as if the game\'s menu track were playing (no sound is played). Audio playing on this phone: reacts to what the phone plays (it needs the \"Record audio\" permission; only while the wallpaper is visible and something plays). None: no music reaction; a steady image.</string>
+    <string name="particle_pulse">Particle pulse</string>
+    <string name="info_particle_pulse">The particles brighten with the music.</string>
+    <string name="glow_pulse">Glow attack</string>
+    <string name="info_glow_pulse">The halo flares on the beat.</string>
+    <string name="wave">Wave follows the music</string>
+    <string name="info_wave">The glow\'s streak shifts with the music; off, it stays put.</string>
+    <string name="start_pulse">Brightness pulse at start-up</string>
+    <string name="info_start_pulse">The brief flash of brightness when the wallpaper starts.</string>
+
+    <!-- Particles -->
+    <string name="sec_particles">Particles</string>
+    <string name="colour_ramp">Colour ramp</string>
+    <string name="info_colour_ramp">The second colour the particles fade towards.</string>
+    <string name="fog">Fog</string>
+    <string name="info_fog">Only visible on some static and dynamic shots.</string>
+    <string name="dof">Depth of field</string>
+    <string name="info_dof">Only visible on some static and dynamic shots.</string>
+
+    <!-- Camera -->
+    <string name="sec_camera">Camera and shots</string>
+    <string name="camera_motion">Camera motion</string>
+    <string name="info_camera_motion">Off: each shot holds its first camera position.</string>
+    <string name="paths_static">Static shots</string>
+    <string name="paths_morph">Morphing shots</string>
+    <string name="paths_dynamic">Dynamic shots</string>
+    <string name="info_paths">The three kinds of camera shot. Only morphing and dynamic shots change the ship. All three off counts as all on.</string>
+
+    <!-- Post -->
+    <string name="sec_post">Post effects</string>
+    <string name="trail">Trail</string>
+    <string name="info_trail">The particles\' afterimage.</string>
+    <string name="glow">Glow halo</string>
+    <string name="info_glow">The flare around the ship.</string>
+    <string name="band">Smear band</string>
+    <string name="info_band">The horizontal streak.</string>
+    <string name="scanlines">Scanlines</string>
+    <string name="info_scanlines">The faint horizontal line pattern over the image.</string>
+    <string name="bloom">Bloom</string>
+    <string name="info_bloom">The soft glow around bright areas.</string>
+    <string name="exposure">Auto exposure</string>
+    <string name="info_exposure">The game\'s brightness levelling. Off: brightness stays fixed.</string>
+    <string name="post_note">Glow halo, smear band, scanlines, bloom and the models rebuild the backdrop when you return to it (a short pause); the rest applies at once.</string>
+
+    <!-- Models -->
+    <string name="sec_models">Models</string>
+    <string name="models_from_folder">Models from %1$s: one folder per set, the .points2 files in it (made on Windows by the converter or the extractor, then copied there).</string>
+    <string name="models_from_legacy">Models from %1$s (the old place; it is used until you pick a model folder below).</string>
+    <string name="models_from_examples">No model in the model folder: the built-in examples play.</string>
+    <string name="models_none_found">No models found there.</string>
+    <string name="models_all_play">Neither the chosen models nor Fury are here: every model of the folder plays.</string>
+    <string name="models_root_files">(models folder)</string>
+    <string name="models_count">%1$s (%2$d)</string>
+    <string name="models_count_part">%1$s (%2$d of %3$d)</string>
+    <string name="models_expand">Show or hide the models of this folder</string>
+    <string name="info_models">Tick folders or single models. One model alone is fine. With nothing ticked the default set, Fury, plays; without Fury, every model of the folder.</string>
+    <string name="hold">Keep each model for at least</string>
+    <string name="info_hold">Minimum time before a new model. \"game\" is the original behaviour (about 20 s).</string>
+    <string name="morph_wait">Wait between morphs at least</string>
+    <string name="info_morph_wait">Minimum time the ship stays formed between morphs. \"game\" is the original behaviour (a few seconds); longer waits show more static shots.</string>
+    <string name="value_game">game</string>
+    <string name="value_s">%1$d s</string>
+    <string name="value_min">%1$d min</string>
+    <string name="value_min_s">%1$d min %2$d s</string>
+
+    <!-- Colours -->
+    <string name="sec_colours">Colours</string>
+    <string name="colours">Colours</string>
+    <string name="col_game">Game colours</string>
+    <string name="col_hue">Hue shift</string>
+    <string name="col_custom">Custom colours</string>
+    <string name="info_colours">Game colours, a hue shift of both colours, or two custom colours: particles and ramp. Brightness stays the game\'s.</string>
+    <string name="hue_shift">Hue shift</string>
+    <string name="value_degrees">%1$d°</string>
+    <string name="col_particles">Particles</string>
+    <string name="col_ramp">Ramp</string>
+    <string name="col_change">Change</string>
+    <string name="col_hue_slider">Hue</string>
+    <string name="col_sat_slider">Saturation</string>
+    <string name="value_percent">%1$d %%</string>
+
+    <!-- Default, about -->
+    <string name="sec_other">Other</string>
+    <string name="model_folder">Model folder</string>
+    <string name="model_folder_none">No folder picked</string>
+    <string name="model_folder_unavailable">%1$s (unavailable)</string>
+    <string name="model_folder_text">Pick a root folder that will contain the model sub-folders. If no models are found, a test one will be copied to an \"Examples\" folder that will be created if needed.</string>
+    <string name="model_folder_choose">Choose</string>
+    <string name="model_folder_confirm">Confirm selection</string>
+    <string name="model_folder_no_picker">This phone has no folder picker.</string>
+    <string name="model_folder_unreadable">The model folder cannot be read: the last models copied from it stay in use.</string>
+    <string name="model_folder_no_create">Could not create the Examples folder or copy the examples there; the built-in examples play until models are in the folder.</string>
+    <string name="info_model_folder">The folder your models are in, with one sub-folder per set (as models/ on Windows). Its .points2 files are copied into the app when the settings open, when the wallpaper starts and when you pick it; delete or add files there with any file manager. Default keeps it.</string>
+    <string name="restore_defaults">Default</string>
+    <string name="info_restore_defaults">Restores the game\'s settings: every effect on, the menu theme, Fury, the game\'s timings and colours. The resolution, the battery saver pause and the app icon stay as they are.</string>
+    <string name="restore_confirm">Restore the game\'s settings?</string>
+    <string name="restore_do">Restore</string>
+    <string name="version">Version %1$s (%2$d)</string>
 </resources>

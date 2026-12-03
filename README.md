@@ -27,13 +27,45 @@ Everything else (what each option does, the HD ships, the converter's
 switches and pitfalls, known issues) is in the
 **[user guide](docs/USER_GUIDE.md)**.
 
+## Android
+
+The same backdrop as a standard Android live wallpaper.
+
+- **Needs:** Android 7.0 or newer, a 64-bit Arm phone and a GPU driver
+  with **Vulkan 1.3**. In practice that means a fairly recent phone; the
+  Android version alone does not guarantee it.
+- **Tested on:** Nubia Z50S Pro, Samsung Galaxy Z Fold6.
+
+1. Install `furia-lwp.apk` from the latest release and open **FURIA-LWP**.
+2. Pick a folder for your models when asked. If it holds none, an
+   `Examples` folder with a few test models is created there.
+3. For the game's ships, extract them on a PC (step 2 above) and copy the
+   `Fury` and `HD` folders from `models/` into the folder you picked.
+   Converted models of your own go there the same way.
+4. Tap **Set as wallpaper**. Every option of the Windows version is in the
+   same screen, which the wallpaper preview's settings button also opens.
+
+**The "Record audio" permission.** It is only requested if you choose
+*Audio playing on this phone* as the music source, so the backdrop can
+react to what the phone is playing. Android has no narrower permission for
+reading the phone's own audio output and may label it "Microphone". The
+wallpaper only looks at short level and frequency snapshots of the output
+while it is visible and something is playing. It does not use the
+microphone, and nothing is recorded, stored or sent anywhere: the app has
+no internet access. Choose *While using the app*: *Only this time* stops
+working after the second time, and the permission then has to be set in
+the system settings.
+
+Because the app declares that permission, its launcher icon can only be
+hidden on Android 9 and older.
+
 ## Settings menu as of v1.0.1
 
 <img width="100%" height="100%" alt="furia-lwp-settings-v101" src="https://github.com/user-attachments/assets/3e0b6389-e937-43e5-9a3e-5eaf5ea4f129" />
 
 ## Coming
 
-- An Android live wallpaper version, next.
+- On Android: framing for tall and square screens, older phones.
 - RGB mode, a camera adjustment for models that are not ship-shaped,
   `.pmd` / `.vmd` support, a standalone converter, an icon, lower memory
   use.
@@ -69,12 +101,17 @@ as an overseer and Opus 5.5 on Extra as the "engineer" which is nearly the same 
   Khronos Group.
 - [ps3recomp](https://github.com/sp00nznet/ps3recomp) by sp00nznet, used by the offline verification tools only.
 - FURIA, the reference.
+- The Android version's example models, converted to point clouds:
+  [Spot](https://www.cs.cmu.edu/~kmcrane/Projects/ModelRepository/) by
+  Keenan Crane (CC0), [3DBenchy](https://www.3dbenchy.com) by Creative
+  Tools (public domain), and Suzanne by Willem-Paul van Overbruggen, from
+  [Blender](https://www.blender.org) (GPL v3 or later).
 
 ## Licence and legal
 
 This project's own code is under the [BSD Zero Clause License](LICENSE): do
 what you like with it. That covers our code only and gives you no rights to
-the game.
+the game. The example models keep their own licences (see Credits).
 
 An unofficial fan project, not affiliated with or endorsed by Sony
 Interactive Entertainment. WipEout is a trademark of Sony Interactive

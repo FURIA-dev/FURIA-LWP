@@ -15,11 +15,18 @@
 #
 # The APK: the manifest and res/ (aapt2), classes.dex, lib/arm64-v8a/libfurialwp.so
 # (debug sections stripped, stored, 16 KB aligned), assets/data/ = data/ (records,
-# .spv, fury.env, fury_menu_eq.bin; deflated). No model and no game file: models
-# are pushed to the device (android/README.md).
+# .spv, fury.env, fury_menu_eq.bin; deflated), assets/examples/ = the three CC0 example
+# models of models/User/CC0/ (3dbenchy, spot, suzanne; the build fails without them).
+# No other model and no game file: the user's models come from the folder they pick
+# (android/README.md).
 #
 # Overrides: ANDROID_API_LEVEL (minSdkVersion and the NDK API level, default 24),
 # JDK_BIN, FURIA_LLVM_ROOT, FURIA_NDK_ROOT.
+#
+# Release signing: FURIA_RELEASE_KS=<keystore> (FURIA_RELEASE_ALIAS, default furia-lwp)
+# signs with that key instead, into build/android/furia-lwp-release.apk; apksigner asks
+# for the password on the terminal (once for a PKCS12 keystore) and the signer's DN and
+# SHA-256 digest are printed. The password is never in a file, argument or variable here.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 
@@ -36,6 +43,12 @@ ANDROID_JAR=$TOOLSET/sdk/platforms/android-$TARGET_SDK/android.jar
 KEYSTORE=$TOOLSET/debug.keystore
 OUT=$ROOT/build/android
 GLSLANG=$ROOT/build/glslang/StandAlone/glslang.exe
+RELEASE_KS=
+RELEASE_ALIAS=${FURIA_RELEASE_ALIAS:-furia-lwp}
+if [[ -n ${FURIA_RELEASE_KS:-} ]]; then
+    [[ -f $FURIA_RELEASE_KS ]] || { echo "error: FURIA_RELEASE_KS: no such keystore file" >&2; exit 1; }
+    RELEASE_KS=$(cygpath -m "$FURIA_RELEASE_KS")
+fi
 
 if [[ -n ${JDK_BIN:-} ]]; then
     JAVAC=$JDK_BIN/javac; JAVA=$JDK_BIN/java
@@ -73,23 +86,33 @@ mkdir -p "$(dirname "$APK_LIB")"
 "$LLVM/bin/llvm-readelf.exe" -d "$APK_LIB" | grep -E "NEEDED" || true
 "$LLVM/bin/llvm-readelf.exe" -lW "$APK_LIB" | grep -E "LOAD" || true
 
-step "java (javac, d8)"
+step "resources (aapt2: the manifest, res/, R.java)"
+rm -rf "$OUT/res.zip" "$OUT/unaligned.apk" "$OUT/aligned.apk" "$OUT/gen/java"
+mkdir -p "$OUT/gen/java"
+"$BT/aapt2.exe" compile --dir "$ROOT/android/res" -o "$OUT/res.zip"
+"$BT/aapt2.exe" link -o "$OUT/unaligned.apk" --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" \
+    "$OUT/res.zip" --min-sdk-version "$API" --target-sdk-version "$TARGET_SDK" --java "$OUT/gen/java"
+
+step "java (javac, d8): java/ and R.java"
 rm -rf "$OUT/classes" "$OUT/dex"
 mkdir -p "$OUT/classes" "$OUT/dex"
-"$JAVAC" --release 11 -Xlint:-options -cp "$ANDROID_JAR" -d "$OUT/classes" \
-    "$ROOT/android/java/furia/lwp/FuriaWallpaperService.java"
+sources=()
+while IFS= read -r f; do sources+=("$f"); done < <(find "$ROOT/android/java" "$OUT/gen/java" -name '*.java')
+"$JAVAC" --release 11 -Xlint:-options -cp "$ANDROID_JAR" -d "$OUT/classes" "${sources[@]}"
 classes=()
 while IFS= read -r c; do classes+=("$OUT/classes/${c#./}"); done < <(cd "$OUT/classes" && find . -name '*.class')
 "$JAVA" -cp "$BT/lib/d8.jar" com.android.tools.r8.D8 --release --min-api "$API" --lib "$ANDROID_JAR" \
     --output "$OUT/dex" "${classes[@]}"
 
-step "package (aapt2; dex, library, assets added)"
-rm -f "$OUT/res.zip" "$OUT/unaligned.apk" "$OUT/aligned.apk"
-"$BT/aapt2.exe" compile --dir "$ROOT/android/res" -o "$OUT/res.zip"
-"$BT/aapt2.exe" link -o "$OUT/unaligned.apk" --manifest "$ROOT/android/AndroidManifest.xml" -I "$ANDROID_JAR" \
-    "$OUT/res.zip" --min-sdk-version "$API" --target-sdk-version "$TARGET_SDK"
+step "package (dex, library, assets added)"
 assets=()
 for f in "$ROOT"/data/*; do assets+=("assets/data/$(basename "$f")=$f"); done
+# The example models (ModelFolder.EXAMPLES), these three only.
+for n in 3dbenchy spot suzanne; do
+    f=$ROOT/models/User/CC0/$n.points2
+    [[ -f $f ]] || { echo "error: missing $f (the example models: models/User/CC0/, CC0, kept out of git)" >&2; exit 1; }
+    assets+=("assets/examples/$n.points2=$f")
+done
 python "$ROOT/android/apk_add.py" "$OUT/unaligned.apk" --stored "lib/arm64-v8a/libfurialwp.so=$APK_LIB" \
     --deflated "classes.dex=$OUT/dex/classes.dex" "${assets[@]}"
 
@@ -97,16 +120,41 @@ step "align (zipalign -P 16)"
 "$BT/zipalign.exe" -f -P 16 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
 "$BT/zipalign.exe" -c -P 16 -v 4 "$OUT/aligned.apk" | grep -E "\.so|Verification"
 
-step "sign (debug key)"
-APK=$OUT/furia-lwp.apk
 apksigner() { "$JAVA" -Xmx1024M -Xss1m --enable-native-access=ALL-UNNAMED -jar "$BT/lib/apksigner.jar" "$@"; }
-apksigner sign --ks "$KEYSTORE" --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android \
-    --out "$APK" "$OUT/aligned.apk"
-apksigner verify --verbose "$APK" | grep -E "^Verifies|^Verified using v[23]" || true
+if [[ -n $RELEASE_KS ]]; then
+    step "sign (release key, alias $RELEASE_ALIAS)"
+    APK=$OUT/furia-lwp-release.apk
+    rm -f "$APK"
+    # apksigner asks for the password itself (no --ks-pass: it reads one line, from the
+    # console when Java has one, else from stdin) and tries it for the key too (no
+    # --key-pass), so a PKCS12 keystore is asked once. Under mintty Java sees no console
+    # and would echo the line: echo is turned off on our terminal for the prompt.
+    tty_echo_off=0
+    if [[ -t 0 ]] && stty -echo 2>/dev/null; then
+        tty_echo_off=1; trap 'stty echo 2>/dev/null' EXIT
+    fi
+    sign_rc=0
+    apksigner sign --ks "$RELEASE_KS" --ks-key-alias "$RELEASE_ALIAS" --out "$APK" "$OUT/aligned.apk" || sign_rc=$?
+    if (( tty_echo_off )); then stty echo 2>/dev/null; trap - EXIT; echo; fi
+    (( sign_rc == 0 )) || { echo "error: apksigner sign failed ($sign_rc)" >&2; exit 1; }
+    apksigner verify --verbose "$APK" | grep -E "^Verifies|^Verified using v[23]" || true
+    echo "signer (note the SHA-256 fingerprint):"
+    apksigner verify --print-certs "$APK" | grep -E "certificate DN|certificate SHA-256 digest"
+else
+    step "sign (debug key)"
+    APK=$OUT/furia-lwp.apk
+    apksigner sign --ks "$KEYSTORE" --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android \
+        --out "$APK" "$OUT/aligned.apk"
+    apksigner verify --verbose "$APK" | grep -E "^Verifies|^Verified using v[23]" || true
+fi
 rm -f "$OUT/unaligned.apk" "$OUT/aligned.apk"
 
 step "manifest as packaged"
-"$BT/aapt2.exe" dump badging "$APK" | grep -iE "^package|sdkVersion|uses-feature|application-label|native-code" || true
+"$BT/aapt2.exe" dump badging "$APK" | grep -iE "^package|sdkVersion|uses-feature|uses-permission|application-label|launchable|native-code" || true
+echo "permissions (exactly RECORD_AUDIO and MODIFY_AUDIO_SETTINGS expected):"
+"$BT/aapt2.exe" dump permissions "$APK"
+echo "models in the APK (the three examples expected, nothing else):"
+python -c "import sys,zipfile; [print(' ', i.filename, i.file_size) for i in zipfile.ZipFile(sys.argv[1]).infolist() if i.filename.lower().endswith('.points2') or i.filename.startswith('assets/examples/')]" "$APK"
 
 step "done"
 ls -l "$APK" | awk '{print $5, $NF}'

@@ -60,6 +60,16 @@ Parity with the reference: `docs/PARITY_TODO.md` (closed 2026-11-26).
   checkout of the public `FURIA-dev/FURIA-LWP`: tracked files hold no user
   name, email or machine path (`$FURIA_REF`, `$FURIA_WORK`), and nothing
   from `models/` or `GAME_DERIVED_do_not_share/`; sweep before a commit.
+- **Android** (`android/`, STATUS "Android"): the same `src/` core; a
+  shared change must leave Windows bit-identical. `$FURIA_ANDROID` (the
+  user's Android port of FURIA, its toolchain and adb) is read-only like
+  the reference and used in place. The phone is the user's own and runs
+  our wallpaper as theirs: our package only, `install -r` never
+  uninstall, no system setting, never "Set wallpaper", no power keys,
+  never take the screen while they use it. Low battery drain and GPU load
+  first; never below 720p with 2x MSAA.
+- Downloads need the user's word in chat, and the main session makes
+  them: the engineer will not download on a relayed approval.
 - Docs: write for a smart reader; no over-explaining.
 
 ## Build and run
@@ -72,6 +82,8 @@ bash tools/build.sh          # everything, into build/
 
 - `build/furia-lwp.exe`: the wallpaper.
 - `build/fury_replay.exe`, `fury_frames.exe`, `fury_logic.exe`: verification.
+- `bash android/build-apk.sh`: `build/android/furia-lwp.apk`
+  (`android/README.md`).
 - `build/recorder/`: `fury_record.exe` (capture -> `frame.rec`),
   `rec_spirv.exe` (-> `frame.spv`), `fury_ab.exe` (capture -> the port's own
   Vulkan backend, dumped).
@@ -89,6 +101,14 @@ There is no test suite; a change is checked against a reference result.
 - **Renderer**: `fury_ab` (the port's backend) against `fury_replay`, compared
   with `tools/ab_compare.py`, bit-exact on every target, on every capture
   (`tools/rec_convert.sh` does it for a new one).
+- **A shared renderer or data change**: the 12 `fury_frames --hash` sets
+  identical before and after (roll, op27, op2E, start27, dyn, morph, at
+  720p and 1080p; scripts and reference hashes under
+  `$FURIA_WORK/furia_android_1203/`: `strips/hashes.sh`,
+  `particles/hashes_modes.sh`, `opt2/hash_new/`). The fx / start / mode
+  suites play the captures' own `.spv`, not `data/`.
+- **Phone numbers**: seed-pinned content, cooled, GPU clock and
+  temperature with each (`android/prof_run.sh`); no bit reference there.
 - **Live path**: one live frame with the recorded values equals `fury_replay`
   (`fury_frames ... 0`); `tools/mode_check.sh`, `mode_check_1080.sh` (the
   played layout over a capture's base, draw 1 from the logic);
@@ -132,6 +152,9 @@ There is no test suite; a change is checked against a reference result.
 - A stopped script can keep running and write the same files as its
   rerun (11-28: a false DIFFERENT): kill by `tasklist`, rerun into a new
   folder.
+- adb lists the phone only after its server restarted once
+  (`kill-server`, `start-server`, from `$FURIA_ANDROID`'s root).
+- D: has ~5 GB free.
 - A recorder that polls the game's memory can pair values of two frames:
   key samples by the game's own counters before trusting a per-frame
   figure.

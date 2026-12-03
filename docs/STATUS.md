@@ -22,76 +22,226 @@ is the slim landing page, `docs/USER_GUIDE.md` the guide, `LICENSE` 0BSD.
 Tracked files hold no user name or machine path: `$FURIA_REF` (the FURIA
 checkout), `$FURIA_WORK` (evidence and dump folders, not in the repo).
 
-**Android (started 12-03, uncommitted):** `android/` builds `furia.lwp`,
-a standard `WallpaperService` around the same `src/` core (guards only;
-the Windows exes stay identical but for the PE stamp). `android/README.md`
-has the build. Toolchain used in place, read-only: `$FURIA_ANDROID` (the
-user's Android port of FURIA: NDK sysroot, SDK tools, debug key, adb) and
-`$FURIA_REF/toolchain/llvm`; no Gradle. Stage 1 done on the user's Fold6
-(Android 16, Adreno 750, Vulkan 1.3; 1856x2160, pre-rotated 270): the
-backdrop draws in the picker's preview, 720p record, cover-cropped (52%
-of the width shows), FIFO + our 60 fps clock, hidden = 0 frames, 0% CPU.
-- **GPU cost, solved 12-03 (uncommitted).** Fold6, 720p, seed-pinned,
-  cooled, timestamps at pass ends (`android/prof_run.sh`, switches in
-  the app's `files/prof.txt`; evidence `$FURIA_WORK/furia_android_1203/`
-  `profile`, `strips`, `particles`, `binning`, `spvopt`). Before: static
-  9.5 ms a frame, morph modes 10 / 9 27 / 35, dynamic 26-57, a glitch
-  strip run +19-26: 19-36 fps at the full 680 MHz. Now every mode 8.5-10
-  ms, 60.0 fps with the GPU at its lowest clock (231 MHz), start-up
-  0.68 s, process CPU 8.5% of a core. Three changes, all shared with
-  Windows, each with the 12 `fury_frames --hash` sets identical before
-  and after (roll, op27, op2E, start27, dyn, morph; both sizes):
-  - **Strip runs in one render pass** (`renderer.md`, the merge rule;
-    `--no-merge`, Android `merge=0`): 501 passes of one quad, each a
-    whole 2x load / store, were 18.8-22.5 ms; now 0.9-2.2. PC: strip
-    frames 5.5 -> 1.2 ms.
-  - **Draw 1 without its dead depth attachment** (`--keep-depth`,
-    `depth_drop=0`): the 2x D32 load / store was ~12.5 ms.
-  - **`data/*.spv` through `tools/spv_opt.py --recipe exact`**, run by
-    `make_data.py` (`--spirv-tools <bin>` or `$SPIRV_TOOLS_BIN`; refuses
-    without, unless `--no-spv-opt`). The cause of the heavy modes: the
-    unoptimised translated vertex programs of modes 5, 9, 10 as Adreno's
-    compiler takes them (11 ms in binning, ~15 more per bin; mode 11's
-    program, as large, was cheap; swapping programs moves the cost, the
-    content and the clipper do not). The recipe computes no float:
-    inlining, store forwarding, SSA, unrolling, scalar replacement, dead
-    code, our own integer-only fold; no `-O`, no folding or simplifying
-    pass (those reassociate floats). SPIRV-Tools v2026.4 (ef96ed7,
-    Apache-2.0), headers 4965431, source at `$FURIA_WORK/spirv-tools-src`
-    (the user approved the download; the main session made it), built
-    into `spirv-tools-build`; not in the repo (40 MB): decide.
-  - fx / start / mode suites 55/55 on merge + depth; they play the
-    captures' own `.spv`, so the hash sets are the proof for `data/`.
-  - Not done: the port-backend A/B (`fury_ab`) after these (replay path
-    untouched); an old-against-new frame comparison on the phone (no bit
-    reference there); 1080p on the phone; furia-lwp.exe's cost on the PC
-    with the new data. Small, exact, open: a twin clear for the
-    conversion before draw 1 (<= 0.4 ms). The per-point vertex split is
-    not needed.
-- Not run: the wallpaper actually set (the user does that; never by us),
-  two Engines, fold / rotation / resize, 120 Hz, the logic's bits under
-  bionic and clang.
-- **The user (12-03): on Android low battery drain and GPU load come
-  first**; "it doesn't matter on a PC", it does on a phone. Exact where
-  it is free, then Android-only savings (lighter passes) are
-  legitimate; propose them with their visible cost. Limits (the user):
-  720p with the game's 2x MSAA is the minimum resolution, never below;
-  the 30 fps mode can come later, not a priority: ours, parked 11-26
-  ("Next" 11; the game's 30 fps mode is its own post chain and runner,
-  `background_logic.md`, not the 60 fps chain at half rate).
-- The user: tray and settings go into the wallpaper's settings activity;
-  converter and extractor stay Windows-only for now (models pushed over
-  adb into `Android/data/furia.lwp/files/models/`, never in the APK);
-  oldest Android possible later (minSdk 24 builds; the floor is the
-  renderer's Vulkan 1.3: render passes, then 32-bit, which needs an NDK
-  download); other aspect ratios with the camera work.
-- The phone is the user's own: only our package, no settings, no "Set
-  wallpaper". adb sees it only after its server restarts once.
-  Evidence: `$FURIA_WORK/furia_android_1203/`.
+**Android: in progress, section "Android" below.** `main` (0b393ea,
+12-03) has stage 1 and three shared GPU savings; no release since 1.0.1
+(its zip has the old `.spv` and none of the savings). Uncommitted: the
+settings screen and app, the conversions' DONT_CARE load.
 
 Run tools from this folder's root. `tools/build.sh` builds everything
 (MinGW-w64 g++ 14, CMake, Ninja). Rules, checks, roles and shell traps:
 `CLAUDE.md`.
+
+## Android (`android/`, from 12-03)
+
+`furia.lwp`: a standard `WallpaperService` around the same `src/` core
+(platform guards only), built by script, no Gradle, no AndroidX
+(`android/README.md`: build, settings table, profiling switches).
+Toolchain used in place, read-only like the reference: `$FURIA_ANDROID`
+(the user's Android port of FURIA: NDK sysroot, SDK tools, debug key,
+adb) and `$FURIA_REF/toolchain/llvm`. minSdk 24 builds; the real floor is
+the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
+16, SM8650 / Adreno 750, main 1856x2160 (pre-rotated 270), cover
+968x2376. Evidence: `$FURIA_WORK/furia_android_1203/`.
+
+**The user's rules for it**
+- Low battery drain and GPU load come first. Exact savings first;
+  Android-only ones that change the picture are proposals with their
+  visible cost. Never below 720p with the game's 2x MSAA. The 30 fps mode
+  (ours, parked 11-26, "Next" 11) is not a priority.
+- Tray and settings live in the wallpaper's settings activity: a plain
+  list, explanations behind (i) popups. A visible app with an option to
+  hide its icon (One UI 8's picker lists no live wallpapers, so the app
+  opens the preview itself). Converter and extractor stay Windows-only.
+  Models live in a folder the user picks (nothing of ours in
+  `Android/data`); the APK carries only the three CC0 examples of
+  `models/User/CC0/` (the user's word; taken at build time, not in git).
+  Other aspect ratios come with the camera work; oldest Android later.
+- The phone is theirs: our package only, `install -r` never uninstall
+  (it is their set wallpaper, main and cover), no system setting, never
+  "Set wallpaper", no power keys, do not take the screen while they use
+  it. Tests that change our settings put them back.
+
+**State**
+- **Stage 1** (committed): one renderer per process, a render thread and
+  swapchain per Engine, the 720p record cover-cropped (the main display
+  shows 52% of the width), FIFO + our 60 fps clock,
+  `setFrameRate(60)` honoured.
+- **Set by the user**, unfolded and folded (One UI keeps two wallpapers;
+  a fold destroys one Engine and makes the other): works, cover screen
+  fine uncorrected. Measured on it: hidden = 0 frames (screen off 23.8
+  min, a full-screen app in front); it draws in the task switcher and on
+  the lock screen, where it is visible; resume within a frame (event
+  driven, renderer kept; Windows polls every 250 ms, hence its hitch);
+  59.94-60.19 fps on a 60 Hz panel.
+- **GPU** (seed-pinned, cooled, timestamps at pass ends:
+  `android/prof_run.sh`, `files/prof.txt`). Before: static 9.5 ms, morph
+  modes 10 / 9 27 / 35, dynamic 26-57, a strip run +19-26; 19-36 fps at
+  680 MHz. Now every mode 8.5-11 ms at 231-422 MHz, start 0.68 s warm
+  (2.2 cold), CPU 6-9% of a core. What did it, all shared with Windows,
+  each with the 12 hash sets identical (CLAUDE.md "Checks"):
+  - strip runs in one render pass: 18.8-22.5 -> 0.9-2.2 ms (PC strip
+    frames 5.5 -> 1.2);
+  - draw 1 without its dead depth attachment: the 2x D32 load / store
+    was ~12.5 ms;
+  - `data/*.spv` through `tools/spv_opt.py --recipe exact`: the heavy
+    modes were the unoptimised translated vertex programs of modes 5, 9,
+    10 as Adreno compiles them (11 ms binning + ~15 per bin; swapping
+    programs moves the cost, content and clipper do not; mode 11's, as
+    large, was cheap; why, unknown). PC: +-0.02 ms, NVIDIA does it
+    itself.
+  - uncommitted: colour twin / grid conversions load DONT_CARE (gain on
+    the phone not measured, ~0.2-0.4 ms expected).
+  Left per frame: draw 1 3-6 ms, the 20 frame draws 2.2-2.7,
+  conversions ~0.9, present 0.3-0.4. The rule that merged the strips
+  merges nothing else.
+- **Memory:** 462 MB PSS while built (released when hidden long: Next 2)
+  (graphics 316: swapchains 64 + 37, our images and clouds 199; native
+  100).
+- **Settings screen and app** (12-03, uncommitted, version 0.2):
+  `SettingsActivity` (launcher alias, the preview's settings button,
+  app info), `files/settings.ini` in the Windows format and keys, no
+  permission in the APK until 0.4 (the condition for hiding the icon
+  since Android 10).
+  Android rows: Set as wallpaper, Show app icon, Pause in battery saver
+  (default off: the user's phone lives in sticky battery saver; on, it
+  plays ~2 s then holds), Free memory when the screen is off for 5 / 10
+  / 15 / 30 / 45 / 60 min (default 30; stored, nothing acts on it yet).
+  Music is menu theme or none; the default is now menu theme as on
+  Windows. Nothing ticked plays Fury. No icon image yet. Windows-side
+  settings code is copied with comments naming its functions, not
+  shared (`src/` untouched).
+  **0.3 (12-03, uncommitted), by the user's review of 0.2 ("everything
+  works", changes apply at once: pushed by one call, nothing polled):**
+  system accent on controls (Material theme, `system_accent1` on 31+,
+  holo blue below), a divider per section, only the switch toggles.
+  Model folder (`ModelFolder.java`): SAF tree, no permission, mirrored
+  into `<files>/models/` by size + mtime (sync on pick, settings resume,
+  service start); first-start dialog and a "Model folder" row; an empty
+  tree gets `Examples/` with the three CC0 models. Roots: the mirror;
+  with no folder stored, the legacy `Android/data` models (the user's
+  phone today: Fury, HD); else the built-in examples. A selection that
+  matches nothing: Fury, else every model. Installed; the UI not seen
+  (list in `android/README.md`'s terms: dialog, seed, sync, revoked
+  tree, accent on One UI). Suzanne's licence unconfirmed before a
+  public APK.
+  **0.4 (12-03, uncommitted): device audio**, `[music] source=pc` (the
+  Windows key), row "Audio playing on this phone", never default.
+  `Visualizer(0)` waveform snapshots (8-bit, largest size, max rate,
+  ~20 Hz) through a copy of `FuryAnalyser` (`jni/furia_audio.cpp`:
+  `src/music.cpp` includes `windows.h`; keep the two in step), levels
+  interpolated per frame, then the Windows normaliser and
+  `pc_response`. Captures only while selected, granted, visible, not
+  saver-held and `isMusicActive()` (1 Hz poll). Manifest:
+  `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`; so the icon hides only on
+  Android 9 and older (the user accepted; the row says so). The user's
+  flow: explanation popup (Cancel / Request permission), greyed with
+  their sentence when permanently denied, back to menu theme when
+  revoked. The user granted it and plays with it (1024 samples at
+  48 kHz, 20 a second). CPU, 60 s on the home screen, per thread
+  (`/proc/<pid>/task` through run-as): process 11.2% of a core
+  capturing, 8.35 with playback paused: +2.8 (`furia-audio` 1.9,
+  `Visualizer` 1.0; binder threads 2.7-2.9 either way). simpleperf
+  on the two threads (30 s): `FuryAnalyser::analyse` 33% of their
+  samples (two transforms a snapshot, the first unused: removed,
+  a local `SnapshotAnalyser`, 216 host inputs bit-identical;
+  `furia-audio` 1.9 -> 1.3, capture now +2.3; the rate stays at the
+  maximum by the user's word), `audio_snapshot` 7%, the rest wake-ups, JNI and the
+  Visualizer's binder / pipe (fixed per snapshot: only a lower rate
+  cuts it). audioserver's side not measured.
+  Creation waits 200 ms after the conditions hold (the Engines' flips
+  at start made it flap): one `capture on` seen after a restart.
+  "Phone audio response" slider (`pc_response`, 1.0-4.0 as Windows,
+  greyed unless the source is the phone): with it every Windows setting
+  that means something on a phone has its row; no model preview (the
+  user: not worth it while conversion is PC-only).
+  Unchecked: bands against a reference, the mic indicator, the slider
+  by eye. The
+  user picked `Download/FURIA-LWP` under 0.3; Fury and HD play from
+  its mirror.
+  **0.2 built and installed, not checked on the device:** the engineer did
+  not take the screen. Owed: screenshots, every setting received and
+  visible (image difference), persistence, the preview's settings
+  button, Set as wallpaper, hide / show icon, HD on / off, a 60 s rate
+  log, the ~2 s warm-up. `settings/toggle_shots.sh` is ready. The phone
+  is at defaults, icon visible, HD (pushed, 13) unticked.
+
+**Next**
+1. The owed device checks, when the user says the phone is free.
+2. Memory releases, built 12-03 (0.5, uncommitted; `MemoryRelease.java`,
+   README "Memory"). (b) the renderer goes at deep idle or after
+   `free_after_minutes` of screen off (non-wakeup alarm, late in doze):
+   PSS 263 -> 48 MB measured with a 20 s hook; return rebuilt in 987
+   ms, then the start effect. (a) a hidden Engine's swapchain goes after
+   30 s (`swap_release=0` in `prof.txt` turns it off): returns through
+   a released swapchain 11-38 ms to the first frame (4 seen; kept: 1-4
+   ms). The user: cannot tell by eye, keep it. Its saving unmeasured
+   (~64 MB expected on the main display). A model or shape setting
+   changed in the screen is applied at the next visible frame: ~0.5 s
+   on that return.
+   **Versions (the user, 12-03):** the next release is 1.0.5 on both;
+   Android's `versionName` 1.0.5, `versionCode` 10005 (the 0.x numbers
+   above were working builds); its release asset
+   `FURIA-LWP-1.0.5-android-arm64.apk`. Windows has no version in the
+   exe: `stage_release.py`'s argument.
+3. Built 12-03 (0.6, uncommitted), all 12 hash sets identical
+   (`furia_android_1203/opt3/`): a twin clear before draw 1 (720p
+   only; `--no-twin-clear`, `twin_clear=0`); DONT_CARE loads on the
+   full-target draws proven at prepare (`renderer.md`; `--keep-load`,
+   `dont_care=0`; `tools/overwrite_check.py` proves the same offline);
+   a pipeline cache file on Android (`pipeline_cache=0`). PC: 0.94 ->
+   0.91 ms a frame. Phone gain of the two trims not measured (needs
+   `prof_run.sh`, i.e. the screen: command lines in the engineer's
+   report, r20-r23). The cache gives no start gain seen (rebuild 1020
+   ms with it at 1080p, 987 before): Adreno keeps its own.
+   **Build time (0.7, uncommitted; the user saw the ~1 s frozen frame
+   after a release at 5 min; the last frame stays up, not black).**
+   Split (`build:` log lines; PC: `FURY_TIME_LOG=<file>`), phone start
+   1406 ms: 32 pipelines 748 (driver; the 4 instanced particle ones
+   170-200 each), clouds 199, the scene's layout read 189 (~2000
+   `draw_info` / `bound` calls each walking the record), buffers 53.
+   Now 418-462 ms: an index per draw marker (189 -> 1-4), clouds read
+   on 8 threads in file order (199 -> 40-57), the last build's
+   pipelines made ahead on 8 threads while the models load
+   (`Player::premake`, keys in `files/pipeline_keys.bin`; `premake=0`),
+   binary searches in prepare. PC start 265 -> ~100 ms expected from
+   the same (layout 99 -> 2, clouds 72 -> 27). 12 hash sets identical
+   (`opt4/`). Measured on service starts after an install (screen
+   dozing: pipeline times vary 388-1271 ms serial); a real rebuild
+   after a release (awake, our cache and keys in): 216 ms, first frame
+   227 ms after the visibility callback (was 1039); pipelines joined
+   in 5.5 ms, clouds 26, images 32. First start without a keys file stays
+   serial.
+   Open: release signing in `build-apk.sh` (the user's key exists,
+   outside the repo; their password, never ours; a release-signed APK
+   does not install over the debug one); an app icon (the user: later);
+   SPIRV-Tools into `third_party/` (40 MB) or kept outside with the tag
+   recorded (today: `$FURIA_WORK/spirv-tools-src`, v2026.4 ef96ed7,
+   headers 4965431; `make_data.py` needs its bin dir). README: Android
+   section and model credits written, to be pushed with the first APK
+   release; the user edits README on GitHub and says when (pull first).
+   The user's tests: 120 Hz stays 60, rotation and 1080p fine, audio
+   reaction fine; AOD later.
+4. Later (the user): render passes
+   for Vulkan < 1.3, 32-bit (an NDK download), camera work for tall and
+   square screens, a release with a real signing key (debug key now).
+
+**Not verified**
+- No bit reference on the phone: same SPIR-V arithmetic, right by eye.
+  The logic's bits under bionic and clang; 1080p on the phone.
+- 120 Hz, the cover display under a full-screen app, always-on display,
+  rotation, per-thread CPU, battery current (no permission).
+- Rerun 12-03 evening on the full tree (`$FURIA_WORK/furia_checks_1203b/`):
+  `fury_ab` 51/51, mode / fx / start / start_live 54/54, `logic_bits`
+  7/7, `logic_by_path` 1255/1255, strips, quads, counts, exposure, eq,
+  `overwrite_check.py`: all PASS. `logic_compare.py` not run (no pinned
+  port log). Start 720 `op0D_s01cda8fa`, FAIL (b, i) in the 11-27 log,
+  passes now: not explained.
+- Windows, current against 1.0.1 (GTX 1660 Ti, the user working, the
+  desktop covered, pause off; `cost/results.txt`): GPU 3D 36-40% against
+  43-71%; start to first present, medians 915 / 937 ms against 1253 /
+  1083 (720p / 1080p); memory equal; CPU 0.4-1.8% of a core both, not
+  separable.
+- Once, after a reinstall, Samsung's picker sent no surface for 70 s.
 
 ## Reference project (read only)
 
@@ -193,7 +343,12 @@ verified. Last synced 2026-11-26. Start from:
     (rates over time), `win_capture.py`, `frames_video.py`,
     `video_stats.py`; `port_run.sh` (old)
   - `extract/extract_game_models.cpp`: the standalone extractor
-  - `make_data.py`: `GAME_DERIVED_do_not_share/` → `data/`
+  - `make_data.py`: `GAME_DERIVED_do_not_share/` → `data/`; its `.spv`
+    through `spv_opt.py --recipe exact` (needs SPIRV-Tools' bin dir:
+    `--spirv-tools` or `$SPIRV_TOOLS_BIN`); `stage_release.py`
+- **`android/`**: the live wallpaper (section "Android"): manifest, Java
+  service and settings, `jni/` glue and profiler, `build-apk.sh`,
+  `prof_run.sh`, `toolchain-arm64.cmake`
   - Older, still on raw captures (tail re-emits not dropped): `rrc_*.py`
     except `rrc_stream.py` / `rrc_vp.py`, `locate_shaders.py`,
     `isolate_check.py`, `replay_compare.py`, `glow_*.py`
@@ -381,8 +536,8 @@ stop after each major addition.
      and pieces of draws 1047-1072, the bloom history's first frame).
      Possible: cut the record after the last played draw (1.6 MB of
      zeros). A formula for the sprite only if it fits exactly.
-2. **The user's list:** next, an **Android live wallpaper** (announced in
-   the README). Then: the frame-by-frame port comparison (5); more memory
+2. **The user's list:** the **Android live wallpaper** (section
+   "Android"). Then: the frame-by-frame port comparison (5); more memory
    (8); an icon (none of the game's); an RGB mode beside the colours (the
    hue cycling over time, or a particle-program variant colouring by
    position / normal / the random bytes; the 11-26 corrupt program could

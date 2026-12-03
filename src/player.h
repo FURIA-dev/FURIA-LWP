@@ -5,9 +5,13 @@
 #pragma once
 #include "vk.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +25,16 @@ FILE* fury_mem_log();
 size_t fury_private_bytes();
 double fury_dedicated_bytes();   // this process's dedicated GPU memory (pdh.dll), -1 if unknown
 void fury_mem_stage(const char* what);
+// Build-time marks: fury_time_stage(what) calls fury_time_mark with a label
+// as the record's preparation passes each step (Player::load / prepare /
+// build, the clouds, the scene; step true), and with details that are no step
+// (fury_time_note; step false). Set by the Android build (its log); else
+// FURY_TIME_LOG=<file> appends the steps with their times there. Neither:
+// one test of a pointer, nothing measured.
+extern void (*fury_time_mark)(const char* what, bool step);
+void fury_time_stage(const char* what);
+void fury_time_note(const char* what);
+bool fury_time_on();
 #ifdef __ANDROID__
 // The Android build's profiler (android/jni/furia_lwp.cpp): when set, called
 // as the live recording reaches each draw's marker, with the command buffer
@@ -48,6 +62,10 @@ struct Gpu {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    // The cache the Player makes its pipelines with: null (the default; Windows),
+    // none. Android sets one after init, loaded from and saved to the app's files
+    // (android/jni/furia_lwp.cpp), and destroys it before destroy().
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
 
     bool init(bool want_surface, std::string& err);
     void destroy();
@@ -117,6 +135,21 @@ public:
     bool prepare(uint32_t last_draw, std::string& err, const std::vector<uint32_t>& per_frame = {},
                  const std::vector<Carry>& carry = {}, const std::vector<Segment>& segments = {},
                  const std::vector<Read>& reads = {});
+    // Pipelines made ahead (Android's rebuild): after load(), before prepare(),
+    // premake() makes the pipelines `keys` name (an earlier build's keys(), of
+    // the same record and settings) on `threads` threads at once. build() then
+    // finds them made, by the same key, from the same create info; those it
+    // does not ask for are destroyed after it (premade_drop). Keys of another
+    // record or set of programs: skipped or dropped. Nothing drawn changes.
+    // keys(): after prepare(), the pipelines that build used.
+    struct PipeKey { uint32_t kind = 0;   // 0: a draw's pipeline (pipeline()), 1: a conversion (ms_pipeline())
+                     uint32_t id = 0;     // the pipeline id, or the conversion's op
+                     uint32_t ms_key = 0, fmt = 0;   // fmt: depth_fmt (resolved), or the conversion's format
+                     uint32_t with_depth = 0, instanced = 0, square = 0; };
+    bool premake(const std::vector<PipeKey>& keys, unsigned threads);
+    const std::vector<PipeKey>& keys() const { return keys_; }
+    uint32_t premade() const { return premade_n_; }          // made by premake
+    uint32_t premade_unused() const { return premade_left_; } // of them, dropped after build
     const uint8_t* read_data(size_t i) const { return i < read_at_.size() ? read_buf_.map + read_at_[i] : nullptr; }
     // The command buffers of one frame, to submit in this order in one
     // vkQueueSubmit: the draws before the segments, segment i for each bit i
@@ -158,6 +191,30 @@ public:
     // (default on; off: as before 12-04). depth_note(): after prepare, which.
     void drop_dead_depth(bool on) { drop_depth_ = on; }
     const std::string& depth_note() const { return depth_note_; }
+    // Before prepare(), the live path: a colour target cleared (REC_CLEAR_COLOR)
+    // whose next use is a drawn draw into it antialiased, with nothing but
+    // clears or a segment boundary between, gets its twin at the clear and both
+    // are cleared: the conversion of the cleared grid into the twin at that draw
+    // (every sample the grid texel, i.e. the clear value) goes (default on; off:
+    // the twin made at the draw and converted, as before 12-04).
+    void twin_clear(bool on) { twin_clear_ = on; }
+    // Before prepare(), the live path: a draw that overwrites every sample of its
+    // one colour target, and that begins its pass, loads it DONT_CARE (default
+    // on; off: LOAD, as before 12-04). Proven at prepare from the stream: no
+    // blend, mask RGBA, no alpha test, no depth or stencil test, no discard or
+    // sample mask in the fragment program, no alpha to coverage and the sample
+    // mask full, scissor and viewport over the render area, no texture an image
+    // of the pass, no triangle culled, and the vertex program's position (the
+    // recorded HLSL's o[0], the forms overwrite_full reads) putting two
+    // triangles on one rectangle over the whole area (to 1/64 pixel: every
+    // sample inside), z in [0, w]. Its vertices and vertex constants must be
+    // the recorded ones every frame: a per_frame draw qualifies only when listed
+    // by fixed_geometry(), and its patch() then has no vs or verts (its
+    // fragment constants only). overwrite_note(): after prepare, which.
+    // tools/overwrite_check.py is the same proof, offline.
+    void dont_care_loads(bool on) { dont_care_ = on; }
+    void fixed_geometry(const std::vector<uint32_t>& draws) { fixed_ = draws; }
+    const std::string& overwrite_note() const { return overwrite_note_; }
     struct Blend { float k[4]; };
     void blend_choices(uint32_t draw, const std::vector<Blend>& choices) { blend_draw_ = draw; blend_k_ = choices; }
     void select_blend(uint32_t k) { if (k < blend_cmds_.size()) blend_sel_ = k; }
@@ -261,6 +318,12 @@ private:
     struct MemUse { uint32_t first = UINT32_MAX, last = 0, n = 0; };
     struct MemPipe { uint32_t id = 0, draw = 0; uint64_t key = 0; size_t spirv = 0; bool ms = false; };
     bool mem_on_ = false;
+    // fury_time_on() (load): build's driver time by kind, for fury_time_stage.
+    bool time_on_ = false;
+    double time_pipe_ms_ = 0, time_image_ms_ = 0, time_set_ms_ = 0;
+    uint32_t time_pipes_ = 0, time_images_ = 0, time_sets_ = 0;
+    std::string time_pipe_list_;   // each pipeline's ms, in the order made
+    void time_stage(const char* what);
     std::vector<MemRec> mem_;
     std::string mem_what_;
     uint32_t mem_obj_ = 0, mem_draw_ = 0, mem_last_ = 0;
@@ -288,6 +351,14 @@ private:
 
     Gpu& g;
     std::vector<uint8_t> rec_;
+    // draw_info's answers for every draw, from one walk of rec_ (made at the
+    // first call; dropped with rec_).
+    mutable std::unordered_map<uint32_t, DrawInfo> info_;
+    mutable bool info_made_ = false;
+    // bound()'s: per draw marker, the first targets and textures bound under it.
+    struct Bound { bool has_target = false, has_tex = false; uint32_t target = 0, mask = 0, handle[16] = {}; };
+    mutable std::unordered_map<uint32_t, Bound> bound_;
+    mutable bool bound_made_ = false;
     std::unordered_map<uint32_t, Obj> objs_;
     std::unordered_map<uint32_t, Pipe> pipes_;
     Buffer ring_;                         // uploads; vertices, indices, constants when verifying
@@ -307,6 +378,9 @@ private:
     std::string merge_note_;
     bool drop_depth_ = true;
     std::string depth_note_;
+    bool twin_clear_ = true, dont_care_ = true;
+    std::vector<uint32_t> fixed_;                     // fixed_geometry()
+    std::string overwrite_note_;
     std::vector<uint32_t> written_;                   // live: targets the frame writes (adopt_targets)
     // blend_choices(): the draw, its choices and their command buffers, and
     // where what follows the draw goes (before the segments).
@@ -385,9 +459,32 @@ private:
     VkPipeline pipeline(uint32_t id, bool with_depth, uint32_t ms_key = 0, bool instanced = false,
                         VkFormat depth_fmt = VK_FORMAT_UNDEFINED);
     VkPipeline ms_pipeline(uint32_t op, bool square, VkFormat fmt);
+    uint64_t pipe_key(bool with_depth, uint32_t ms_key, bool instanced, VkFormat depth_fmt) const;
+    VkPipeline make_pipeline(const Pipe& P, uint32_t id, bool with_depth, uint32_t ms_key, bool instanced,
+                             VkFormat depth_fmt) const;
+    VkPipeline make_ms_pipeline(const Pipe& prog, uint32_t op, bool square, VkFormat fmt) const;
+    // premake()'s pipelines not yet asked for by build: (kind, id, key) -> their key.
+    std::map<std::tuple<uint32_t, uint32_t, uint64_t>, PipeKey> premade_;
+    std::vector<PipeKey> keys_;   // the pipelines this build used, in the order first asked for
+    uint32_t premade_n_ = 0, premade_left_ = 0;
+    void premade_taken(uint32_t kind, uint32_t id, uint64_t key);
+    void premade_drop();
+    // premake's work while its threads run (premake_join ends it).
+    struct PremakeJob { PipeKey k; const Pipe* prog; uint64_t key; VkPipeline p; };
+    std::vector<PremakeJob> pm_jobs_;
+    std::vector<std::thread> pm_pool_;
+    std::atomic<size_t> pm_next_{ 0 };
+    void premake_join();
     void ms_run(uint32_t op, Obj& o);
     void ms_to_grid(Obj* o);
     void ms_to_twin(Obj* o);
     Obj* target_of(uint32_t handle);
     const Image* image_of(uint32_t handle) const;
+    // dont_care_loads()' geometry: pipeline `pipe` drawing `nv` vertices of
+    // `stride` bytes (and `ni` indices after them) with vertex constants `vs`
+    // (vs_n bytes) through viewport vp covers the render area rw x rh. why:
+    // the reason when not.
+    bool overwrite_full(uint32_t pipe, const uint8_t* verts, uint32_t nv, uint32_t stride, uint32_t ni,
+                        const uint8_t* vs, uint32_t vs_n, const VkViewport& vp, uint32_t rw, uint32_t rh,
+                        std::string& why) const;
 };

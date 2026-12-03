@@ -1,9 +1,13 @@
 #include "fury_clouds.h"
 #include "fury_logic.h"
+#include "player.h"   // fury_time_stage
 
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #ifdef _WIN32
 #include <windows.h>   // MultiByteToWideChar
@@ -73,15 +77,35 @@ bool FuryClouds::load_files(const std::vector<std::wstring>& files, const std::v
                             std::string& skipped, std::string& err)
 {
     points.clear(); boxes.clear(); names.clear();
+    if (fury_time_on()) fury_time_stage("clouds: load_files");
+    // Each file read and decoded on its own (load_one touches nothing shared),
+    // on up to 8 threads; then taken in the files' order, as one by one.
+    struct One { std::vector<FuryCloudPoint> p; FuryCloudBox box; std::string why; bool ok = false; };
+    std::vector<One> got(files.size());
+    std::atomic<size_t> next{ 0 };
+    auto work = [&]() {
+        for (size_t i; (i = next.fetch_add(1)) < files.size();) got[i].ok = load_one(files[i], got[i].p, got[i].box, got[i].why);
+    };
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t nthreads = std::min<size_t>(files.size(), std::min(8u, hw ? hw : 1u));
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < nthreads; t++) pool.emplace_back(work);
+    work();
+    for (std::thread& t : pool) t.join();
     for (size_t i = 0; i < files.size(); i++) {
-        std::vector<FuryCloudPoint> p;
-        FuryCloudBox box;
-        std::string why;
         const std::string label = i < labels.size() ? labels[i] : std::to_string(i);
-        if (!load_one(files[i], p, box, why)) { skipped += label + ": " + why + "\n"; continue; }
-        points.push_back(std::move(p));
-        boxes.push_back(box);
+        if (!got[i].ok) { skipped += label + ": " + got[i].why + "\n"; continue; }
+        points.push_back(std::move(got[i].p));
+        boxes.push_back(got[i].box);
         names.push_back(label);
+    }
+    if (fury_time_on()) {
+        size_t n = 0;
+        for (const auto& p : points) n += p.size();
+        char b[160];
+        snprintf(b, sizeof b, "clouds: %zu files read and decoded, %zu points (%.1f MB as 48 B points)", points.size(), n,
+                 n * 48.0 / 1048576.0);
+        fury_time_stage(b);
     }
     if (points.empty()) { err = "no model could be loaded"; return false; }
     return true;

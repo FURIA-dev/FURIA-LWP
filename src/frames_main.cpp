@@ -40,6 +40,10 @@
 //                           the files' base names
 //   --cloud-switch <f> <a>,<b>  from frame f on (before its logic step); prints
 //                           the switch's CPU time and frames f-3..f+3's times
+//   --keys-out <file>       the pipelines the build used (Player::keys), raw
+//   --premake <file>        such keys made ahead on 8 threads after load
+//                           (Player::premake, Android's rebuild): the frames
+//                           must equal a run without it
 //   --cloud-check           only: the record's draw 1 rebuilt from its own pair
 //                           (or --clouds), byte for byte (Player::check_sources);
 //                           exit 0 when equal
@@ -130,6 +134,12 @@
 //                           fail (Player::drop_dead_depth(false)), as before 12-04
 //   --no-merge              each strip run drawn a pass a draw, as before 12-03
 //                           (FuryScene::merge_strips(false); stderr says what merged)
+//   --no-twin-clear         a cleared target's twin made at its first antialiased
+//                           draw and converted there, as before 12-04
+//                           (Player::twin_clear(false))
+//   --keep-load             every draw loads its target, as before 12-04
+//                           (Player::dont_care_loads(false); stderr says which
+//                           draws load DONT_CARE and why the others not)
 //   --keep-history          the bloom history (Photo Mode's motion blur, weighed
 //                           0 by draw 25) drawn and carried as recorded; by
 //                           default left out when the record shows it dead
@@ -213,13 +223,14 @@ static bool apply_spec(FuryEffects& e, const std::string& spec)
 int main(int argc, char** argv)
 {
     bool fx = false, fx_off = false, recorded = false, check = false, hold = false, post_check = false, keep_history = false;
-    bool no_merge = false, keep_depth = false;
+    bool no_merge = false, keep_depth = false, no_twin_clear = false, keep_load = false;
     std::string post_path, timeline_path, hash_path, consts_path;
     int hash_every = 1;
     bool no_start_fx = false, start_fx = false;
     int start_op = -1;
     int32_t start_seed = 0;
     int fx_op = -1, m = 1, ca = -1, cb = -1, sw_frame = 0, sa = -1, sb = -1, models_at = 0;
+    std::string keys_out, premake_from;   // --keys-out, --premake (Player::premake's test)
     std::string ca_s, cb_s, sa_s, sb_s, at_a_s, at_b_s;
     int32_t fx_seed = 0;
     float adapted0 = 0, hold_fc3 = 0, model_hold = 0, morph_wait = 0;
@@ -269,6 +280,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--keep-history")) keep_history = true;
         else if (!strcmp(argv[i], "--no-merge")) no_merge = true;
         else if (!strcmp(argv[i], "--keep-depth")) keep_depth = true;
+        else if (!strcmp(argv[i], "--no-twin-clear")) no_twin_clear = true;
+        else if (!strcmp(argv[i], "--keep-load")) keep_load = true;
         else if (!strcmp(argv[i], "--consts") && i + 1 < argc) consts_path = argv[++i];
         else if (!strcmp(argv[i], "--effects") && i + 1 < argc) {
             if (!eff.load_ini(argv[++i])) { fprintf(stderr, "fury_frames: --effects %s: cannot read\n", argv[i]); return 2; }
@@ -309,6 +322,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--cloud-check")) check = true;
         else if (!strcmp(argv[i], "--points2") && i + 1 < argc) points2 = argv[++i];
         else if (!strcmp(argv[i], "--models") && i + 1 < argc) models_at = ++i;
+        else if (!strcmp(argv[i], "--keys-out") && i + 1 < argc) keys_out = argv[++i];
+        else if (!strcmp(argv[i], "--premake") && i + 1 < argc) premake_from = argv[++i];
         else if (!strcmp(argv[i], "--hold") && i + 1 < argc) model_hold = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--morph-wait") && i + 1 < argc) morph_wait = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--clouds") && i + 1 < argc) {
@@ -356,6 +371,8 @@ int main(int argc, char** argv)
         scene->keep_history(keep_history);
         scene->merge_strips(!no_merge);
         player->drop_dead_depth(!keep_depth);
+        player->twin_clear(!no_twin_clear);
+        player->dont_care_loads(!keep_load);
         {
             std::string off;
             for (int i = 0; FuryEffects::kKeys[i]; i++)
@@ -371,6 +388,16 @@ int main(int argc, char** argv)
             for (const auto& p : given) if (!p.s->empty()) *p.v = fury_cloud_index(p.s->c_str());
         }
         bool ok = player->load(argv[1], argv[2], err, kLiveRing);
+        if (ok && !premake_from.empty()) {   // --premake: the keys file's pipelines made ahead, on 8 threads
+            std::vector<Player::PipeKey> k;
+            if (FILE* f = fopen(premake_from.c_str(), "rb")) {
+                Player::PipeKey one;
+                while (fread(&one, sizeof one, 1, f) == 1) k.push_back(one);
+                fclose(f);
+            }
+            player->premake(k, 8);   // joined at the player's prepare
+            fprintf(stderr, "fury_frames: --premake: %zu keys read\n", k.size());
+        }
         if (ok && !recorded) {
             std::string skipped;
             ok = model_files.empty() ? scene->load_clouds(*player, points2, err)
@@ -429,6 +456,16 @@ int main(int argc, char** argv)
             fprintf(stderr, "fury_frames: %s\n", err.c_str());
             rc = 1;
         } else {
+            if (!premake_from.empty())
+                fprintf(stderr, "fury_frames: --premake: %u made ahead, %u of them not asked for by the build (destroyed)\n",
+                        player->premade(), player->premade_unused());
+            if (!keys_out.empty()) {   // --keys-out: the pipelines this build used (Player::keys)
+                if (FILE* f = fopen(keys_out.c_str(), "wb")) {
+                    fwrite(player->keys().data(), sizeof(Player::PipeKey), player->keys().size(), f);
+                    fclose(f);
+                }
+                fprintf(stderr, "fury_frames: --keys-out: %zu keys\n", player->keys().size());
+            }
             fprintf(stderr, "fury_frames: %s\n", scene->history_note().c_str());
             fprintf(stderr, "fury_frames: draw 1's programs, by mode:");
             for (int k = 0; k < scene->variants(); k++) fprintf(stderr, " %d", scene->mode_of_variant(k));
@@ -508,6 +545,8 @@ int main(int argc, char** argv)
                         ns->keep_history(keep_history);
                         ns->merge_strips(!no_merge);
                         np->drop_dead_depth(!keep_depth);
+                        np->twin_clear(!no_twin_clear);
+                        np->dont_care_loads(!keep_load);
                         bool ok2 = np->load(argv[1], argv[2], err, kLiveRing);
                         std::string skipped;
                         if (ok2 && !recorded)
