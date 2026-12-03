@@ -22,11 +22,12 @@ is the slim landing page, `docs/USER_GUIDE.md` the guide, `LICENSE` 0BSD.
 Tracked files hold no user name or machine path: `$FURIA_REF` (the FURIA
 checkout), `$FURIA_WORK` (evidence and dump folders, not in the repo).
 
-**Android: in progress, section "Android" below.** `main` (072f597,
-12-03) has Android 1.0.5 and the shared savings; no release since 1.0.1
-(its zip has the old `.spv` and none of them). Next: the user guide's
-Android section, then the 1.0.5 releases (Windows zip, the APK signed
-by the user with their key).
+**Released 12-03: 1.0.5** (tag on 5409460): the Windows zip and
+`FURIA-LWP-1.0.5-android-arm64.apk`, signed with the user's release key
+(theirs, outside the repo; certificate SHA-256 d9722e1b...16660a40; only
+they can run the release build: `FURIA_RELEASE_KS`). Their Fold6 runs
+that APK (not debuggable: no `run-as`; a debug build cannot install over
+it). Android: section "Android" below.
 
 Run tools from this folder's root. `tools/build.sh` builds everything
 (MinGW-w64 g++ 14, CMake, Ninja). Rules, checks, roles and shell traps:
