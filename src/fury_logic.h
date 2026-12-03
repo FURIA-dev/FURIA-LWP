@@ -11,6 +11,9 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <cstdio>
+#endif
 
 // A static or morph path, or one section of a dynamic path.
 struct FuryPath {
@@ -57,6 +60,10 @@ bool fury_load_cloud_boxes(const std::string& dir, FuryCloudBox out[19], std::st
 // and min < max on z (modes 5 and 11 divide by the z extent). False with err
 // for a file that is no .points2.
 bool fury_read_cloud_header(const std::wstring& path, FuryCloudBox& box, uint32_t& count, uint32_t& data, std::string& err);
+#ifndef _WIN32
+// Where there is no _wfopen (Android): the wide path as UTF-8, fopen'd.
+std::FILE* fury_wfopen(const std::wstring& path, const char* mode);
+#endif
 
 // libc rand() of the EBOOT (0x3FD6B0): an LCG behind a 32-entry shuffle,
 // 30-bit results.

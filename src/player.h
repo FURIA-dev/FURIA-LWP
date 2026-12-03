@@ -21,6 +21,16 @@ FILE* fury_mem_log();
 size_t fury_private_bytes();
 double fury_dedicated_bytes();   // this process's dedicated GPU memory (pdh.dll), -1 if unknown
 void fury_mem_stage(const char* what);
+#ifdef __ANDROID__
+// The Android build's profiler (android/jni/furia_lwp.cpp): when set, called
+// as the live recording reaches each draw's marker, with the command buffer
+// that draw's commands go to. Null (the default): nothing.
+extern void (*fury_prof_mark)(VkCommandBuffer cmd, uint32_t draw);
+// The profiler's experiments: set before Gpu::init, which then enables the
+// features they need (pipeline statistics, depth clamp) where the device has
+// them. False: nothing.
+extern bool fury_prof_pipeline_stats;
+#endif
 
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;
@@ -127,6 +137,27 @@ public:
     // sample is not taken either. Not the instanced draw or the blend
     // choices' draw. Empty (the default): the recording as it is.
     void skip_draws(const std::vector<uint32_t>& draws) { skip_ = draws; }
+    // Before prepare(), the live path only: runs of draws first..last whose
+    // consecutive draws may share one render pass (FuryScene: the strip runs).
+    // A draw of a run joins the pass the draw before it left open when only
+    // state lies between them (targets, pipeline, constants, textures,
+    // viewport, scissor, stencil reference, blend constants, depth bias,
+    // sample grid, a mark that starts or ends no segment), it goes to the
+    // same command buffer with the same attachments, depth, sample grid and
+    // render area, its attachments and textures need no conversion, and no
+    // texture it samples is an image of the pass; anything else ends the pass
+    // first (EndRendering and the barrier every pass ends with). The same
+    // draws, state and order: only the pass boundaries between them go.
+    // merge_note(): after prepare, what merged, and where outside the runs
+    // the rule holds too (not merged).
+    void merge_runs(const std::vector<Segment>& runs) { merge_ = runs; }
+    const std::string& merge_note() const { return merge_note_; }
+    // Before prepare(), the live path: a draw whose depth test cannot fail (the
+    // image holds its clear value 1.0, the draw writes no depth, tests no
+    // stencil, compares LEQUAL or ALWAYS) is drawn without the attachment
+    // (default on; off: as before 12-04). depth_note(): after prepare, which.
+    void drop_dead_depth(bool on) { drop_depth_ = on; }
+    const std::string& depth_note() const { return depth_note_; }
     struct Blend { float k[4]; };
     void blend_choices(uint32_t draw, const std::vector<Blend>& choices) { blend_draw_ = draw; blend_k_ = choices; }
     void select_blend(uint32_t k) { if (k < blend_cmds_.size()) blend_sel_ = k; }
@@ -272,6 +303,10 @@ private:
     VkCommandBuffer tail_cmd_ = VK_NULL_HANDLE;       // with segments: the draws after them
     std::vector<Segment> segs_;
     std::vector<uint32_t> skip_;                      // skip_draws()
+    std::vector<Segment> merge_;                      // merge_runs()
+    std::string merge_note_;
+    bool drop_depth_ = true;
+    std::string depth_note_;
     std::vector<uint32_t> written_;                   // live: targets the frame writes (adopt_targets)
     // blend_choices(): the draw, its choices and their command buffers, and
     // where what follows the draw goes (before the segments).

@@ -340,15 +340,38 @@ bool fury_load_cloud_boxes(const std::string& dir, FuryCloudBox out[19], std::st
     return true;
 }
 
+#ifndef _WIN32
+FILE* fury_wfopen(const std::wstring& path, const char* mode)
+{
+    std::string s;   // wchar_t is UTF-32 here
+    for (wchar_t wc : path) {
+        const uint32_t c = (uint32_t)wc;
+        if (c < 0x80) s += (char)c;
+        else if (c < 0x800) { s += (char)(0xC0 | c >> 6); s += (char)(0x80 | (c & 0x3F)); }
+        else if (c < 0x10000) { s += (char)(0xE0 | c >> 12); s += (char)(0x80 | (c >> 6 & 0x3F)); s += (char)(0x80 | (c & 0x3F)); }
+        else { s += (char)(0xF0 | c >> 18); s += (char)(0x80 | (c >> 12 & 0x3F)); s += (char)(0x80 | (c >> 6 & 0x3F)); s += (char)(0x80 | (c & 0x3F)); }
+    }
+    return fopen(s.c_str(), mode);
+}
+#endif
+
 bool fury_read_cloud_header(const std::wstring& path, FuryCloudBox& box, uint32_t& count, uint32_t& data, std::string& err)
 {
     box = FuryCloudBox();
+#ifdef _WIN32
     FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    FILE* f = fury_wfopen(path, "rb");
+#endif
     if (!f) { err = "cannot open"; return false; }
     unsigned char h[0x80];
     const size_t got = fread(h, 1, sizeof h, f);
     fseek(f, 0, SEEK_END);
+#ifdef _WIN32
     const long long size = _ftelli64(f);
+#else
+    const long long size = (long long)ftello(f);
+#endif
     fclose(f);
     if (got < sizeof h) { err = "shorter than the 128-byte header"; return false; }
     auto be32 = [&](size_t o) { return (uint32_t)h[o] << 24 | (uint32_t)h[o + 1] << 16 | (uint32_t)h[o + 2] << 8 | h[o + 3]; };

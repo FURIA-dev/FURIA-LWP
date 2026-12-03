@@ -170,6 +170,22 @@ What the scripts are: `background_logic.md` "Sub-effect scripts".
   frames): strip frames 8.3 ms (501 passes, each with a full barrier), blend
   and quad frames 3.5 ms, plain 3.35 ms; mean 3.74 ms. 4.3 MB of host data,
   2.5 MB of chain targets; private bytes unchanged within noise.
+- **Strip runs in one pass** (12-03; `Player::merge_runs`, live path only,
+  the runs from `FuryScene`'s strip alternatives; `fury_frames --no-merge`,
+  Android `merge=0`): a draw joins the pass the draw before it left open when
+  only state lies between them, same command buffer, attachments, depth,
+  sample grid and render area, no conversion due, and none of its textures is
+  an image of the pass; anything else ends the pass first. Same draws, state
+  and order; only the boundaries (End, the full barrier, Begin) go. stderr /
+  logcat give what merged and where else the rule would hold.
+- **A depth test that cannot fail** (12-04; `Player::drop_dead_depth`, live
+  path; `fury_frames --keep-depth`, Android `depth_drop=0`): a draw is drawn
+  without its depth attachment when the image holds its clear value 1.0 (a
+  whole depth clear to 1.0, no drawn draw has written depth since), the draw
+  writes no depth, tests no stencil and compares LEQUAL or ALWAYS: every
+  fragment the clip keeps passes. Draw 1 at both sizes (its variants share
+  its render state). 12 hash sets identical; Fold6 dynamic mode 5 draw 1
+  29.1 → 16.6 ms; GTX 1660 Ti within noise.
 
 ## The particle draw (instanced, 11-26)
 

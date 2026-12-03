@@ -8,9 +8,16 @@
 #include <map>
 #include <tuple>
 
+#ifdef _WIN32
 #include <psapi.h>
+#endif
 
 // ---- FURY_MEM_LOG -----------------------------------------------------------
+
+#ifdef __ANDROID__
+void (*fury_prof_mark)(VkCommandBuffer cmd, uint32_t draw) = nullptr;
+bool fury_prof_pipeline_stats = false;
+#endif
 
 FILE* fury_mem_log()
 {
@@ -20,6 +27,24 @@ FILE* fury_mem_log()
     return f;
 }
 
+#ifndef _WIN32
+// Elsewhere (Android): the process's private memory as /proc reads it
+// (Private_Clean + Private_Dirty of smaps_rollup, kB), 0 when unreadable; no
+// per-process GPU counter (-1).
+size_t fury_private_bytes()
+{
+    FILE* f = fopen("/proc/self/smaps_rollup", "r");
+    if (!f) return 0;
+    char line[256];
+    size_t kb = 0, v = 0;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "Private_Clean: %zu kB", &v) == 1 || sscanf(line, "Private_Dirty: %zu kB", &v) == 1) kb += v;
+    fclose(f);
+    return kb * 1024;
+}
+
+double fury_dedicated_bytes() { return -1; }
+#else
 size_t fury_private_bytes()
 {
     PROCESS_MEMORY_COUNTERS_EX c{};
@@ -62,6 +87,7 @@ double fury_dedicated_bytes()
     for (DWORD i = 0; i < n; i++) sum += ((const Item*)buf.data())[i].v.d;
     return sum;
 }
+#endif
 
 void fury_mem_stage(const char* what)
 {
@@ -82,8 +108,13 @@ void fury_mem_stage(const char* what)
 
 bool Gpu::init(bool want_surface, std::string& err)
 {
+#ifdef __ANDROID__
+    if (!vk_load_global()) { err = "no libvulkan.so"; return false; }
+    const char* iext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME };
+#else
     if (!vk_load_global()) { err = "no vulkan-1.dll"; return false; }
     const char* iext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
+#endif
     VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
     app.pApplicationName = "FURIA-LWP";
     app.apiVersion = VK_API_VERSION_1_3;
@@ -151,6 +182,12 @@ bool Gpu::init(bool want_surface, std::string& err)
     // it the port reports and ignores it (rsx_vulkan_backend.c), as here.
     alpha_to_one = have.alphaToOne == VK_TRUE;
     f2.features.alphaToOne = have.alphaToOne;
+#ifdef __ANDROID__
+    if (fury_prof_pipeline_stats) {   // the profile build's experiments (android/jni/furia_prof.h)
+        f2.features.pipelineStatisticsQuery = have.pipelineStatisticsQuery;
+        f2.features.depthClamp = have.depthClamp;
+    }
+#endif
     const char* dext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &f2;
@@ -1680,12 +1717,128 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         cmd_ = next;
     };
     size_t seg_at = 0;   // the next segment to start
+    // merge_runs() (live): open_, the pass a draw of a run left open (cb null:
+    // none); prev_, the last plain draw's pass while only state followed it
+    // (the rule's count outside the runs, nothing merged there).
+    struct PassKey { VkCommandBuffer cb = VK_NULL_HANDLE; uint32_t targets[4]{}, ntargets = 0, depth = 0, msi = 0, rw = 0, rh = 0;
+                     bool with_depth = false; uint32_t first = 0, last = 0; };
+    PassKey open_, prev_;
+    uint32_t merged_saved = 0, merged_runs = 0, would_n = 0;
+    std::string merged_list, would_list;
+    uint32_t would_first = 0, would_last = 0;
+    // A depth whose test cannot fail (live): the image holds its clear value
+    // 1.0 (a whole depth clear to 1.0, no drawn draw has written depth since),
+    // the draw writes no depth and tests no stencil, and compares LEQUAL or
+    // ALWAYS (or tests nothing): every fragment the clip keeps (z in [0, 1])
+    // passes, so the draw is the same without the attachment (no load, test or
+    // store). depth_one: depth objects holding 1.0 as the frame stands.
+    std::unordered_map<uint32_t, bool> depth_one;
+    std::string dropped_depth;
+    auto rs_of = [&](uint32_t pipe, rec_pipeline& r) {
+        auto it = pipes_.find(pipe);
+        if (it == pipes_.end() || !it->second.rec) return false;
+        memcpy(&r, it->second.rec, sizeof r);
+        return true;
+    };
+    auto writes_depth = [&](uint32_t pipe) {
+        rec_pipeline r;
+        return !rs_of(pipe, r) || (r.rs[RS_DEPTH_TEST] && r.rs[RS_DEPTH_WRITE]) || r.rs[RS_STENCIL];
+    };
+    auto depth_noop = [&](uint32_t pipe, uint32_t depth) {
+        rec_pipeline r;
+        if (!live || !drop_depth_ || !rs_of(pipe, r)) return false;
+        auto it = depth_one.find(depth);
+        if (it == depth_one.end() || !it->second) return false;
+        if (r.rs[RS_STENCIL] || (r.rs[RS_DEPTH_TEST] && r.rs[RS_DEPTH_WRITE])) return false;
+        return !r.rs[RS_DEPTH_TEST] || r.rs[RS_DEPTH_FUNC] == 0x0203u || r.rs[RS_DEPTH_FUNC] == 0x0207u;
+    };
+    auto in_runs = [&](uint32_t d) {
+        if (!live) return false;
+        for (const Segment& s : merge_) if (d >= s.first && d <= s.last) return true;
+        return false;
+    };
+    auto note_would = [&]() {   // a stretch of draws the rule would join, closed
+        if (!would_first) return;
+        would_n += would_last - would_first;   // pass boundaries the rule would drop there
+        would_list += (would_list.empty() ? "" : ", ") + std::to_string(would_first) + ".." + std::to_string(would_last);
+        would_first = 0;
+    };
+    auto close_pass = [&]() {
+        if (!open_.cb) return;
+        vkCmdEndRendering(open_.cb);
+        barrier(open_.cb);
+        if (open_.last > open_.first) {
+            merged_saved += open_.last - open_.first;
+            merged_runs++;
+            merged_list += (merged_list.empty() ? "" : ", ") + std::to_string(open_.first) + ".." + std::to_string(open_.last);
+        }
+        open_ = PassKey();
+    };
+    // The rule: whether draw d, with the state st as it stands at its REC_DRAW,
+    // may be recorded into pass k without anything between them.
+    auto joins = [&](const PassKey& k, uint32_t d) -> bool {
+        if (!live || !k.cb || k.cb != cmd_ || d >= REC_VARIANT_MARK || d > last_draw || skipped(d) || d == inst_draw_ ||
+            (d == blend_draw_ && !blend_cmds_.empty()))
+            return false;
+        if (st.ntargets != k.ntargets || !st.ntargets) return false;
+        for (uint32_t i = 0; i < st.ntargets; i++) if (st.targets[i] != k.targets[i] || !objs_.count(st.targets[i])) return false;
+        const bool wd = st.depth && objs_.count(st.depth);
+        if (wd != k.with_depth || (wd && st.depth != k.depth)) return false;
+        // The sample grid as the draw below takes it, with no twin to make:
+        // a twin made here would need a conversion inside the pass.
+        uint32_t m = 0;
+        if (st.sx * st.sy > 1 && g.sample_shading) {
+            m = st.sx * st.sy == 2 ? 1 : st.sx * st.sy == 4 ? 2 : 0;
+            auto twin_ok = [&](uint32_t id) { const Obj& ob = objs_[id]; return ob.ms.img && ob.sx == st.sx && ob.sy == st.sy; };
+            for (uint32_t i = 0; m && i < st.ntargets; i++) if (!twin_ok(st.targets[i])) return false;
+            if (m && wd && !twin_ok(st.depth)) return false;
+        }
+        if (m != k.msi) return false;
+        // Its attachments need no conversion: the pass's draws left them in the
+        // state this draw wants (MS_TWIN when drawn at pixel size).
+        auto conv_free = [&](uint32_t id) {
+            const Obj& ob = objs_[id];
+            return !ob.ms.img || (m ? ob.ms_state != MS_GRID : ob.ms_state != MS_TWIN);
+        };
+        for (uint32_t i = 0; i < st.ntargets; i++) if (!conv_free(st.targets[i])) return false;
+        if (wd && !conv_free(st.depth)) return false;
+        const uint32_t sx = m ? st.sx : 1, sy = m ? st.sy : 1;
+        const Image& t0 = objs_[st.targets[0]].im;
+        if (t0.w / sx != k.rw || t0.h / sy != k.rh) return false;
+        // No texture is an image of the pass (no feedback), none needs a
+        // conversion (ms_to_grid of a twin newer than its grid).
+        std::vector<VkImage> att;
+        for (uint32_t i = 0; i < st.ntargets; i++) { att.push_back(objs_[st.targets[i]].im.img); att.push_back(objs_[st.targets[i]].ms.img); }
+        if (wd) { att.push_back(objs_[st.depth].im.img); att.push_back(objs_[st.depth].ms.img); }
+        for (uint32_t u = 0; u < 16; u++) {
+            if (!(st.tex.mask >> u & 1)) continue;
+            const uint32_t h = st.tex.unit[u].handle;
+            const Image* im = image_of(h);
+            if (im && im->img && std::find(att.begin(), att.end(), im->img) != att.end()) return false;
+            const Obj* to = target_of(h);
+            if (to && to->ms.img && to->ms_state == MS_TWIN) return false;
+            for (uint32_t i = 0; to && i < st.ntargets; i++) if (to == &objs_[st.targets[i]]) return false;
+        }
+        return true;
+    };
     g.begin();
     for (size_t o = 8; o + 8 <= rec_.size();) {
         uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
         const uint8_t* p = &rec_[o + 8];
         const uint32_t* w = (const uint32_t*)p;
         o += 8 + bytes;
+        // merge_runs: between two draws of one pass only state; anything else
+        // ends the open pass (and the would-join stretch) first.
+        if (live && op != REC_DRAW) {
+            const bool boundary = op == REC_MARK && ((seg_at < segs_.size() && w[0] == segs_[seg_at].first) ||
+                                                     (!segs_.empty() && w[0] == segs_.back().last + 1));
+            const bool state_op = op == REC_BIND_TARGETS || op == REC_BIND_PIPELINE || op == REC_VS_CONST || op == REC_PS_CONST ||
+                                  op == REC_BIND_TEXTURES || op == REC_VIEWPORT || op == REC_SCISSOR || op == REC_STENCIL_REF ||
+                                  op == REC_BLEND_CONST || op == REC_DEPTH_BIAS || op == REC_SAMPLE_GRID || (op == REC_MARK && !boundary) ||
+                                  // no case below: recorded as nothing
+                                  op == REC_DEPTH_BOUNDS || op == REC_BIND_VTEXTURES;
+            if (!state_op) { close_pass(); prev_ = PassKey(); note_would(); }
+        }
         switch (op) {
         case REC_TEXTURE_CREATE: {
             if (be_format(w[1]) == VK_FORMAT_UNDEFINED) {
@@ -1833,6 +1986,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             break;
         }
         case REC_CLEAR_DS: case REC_CLEAR_DS_RECT: {
+            if (w[1] & 1) {   // depth cleared: to 1.0 over the whole image, or not known to hold 1.0
+                float z; memcpy(&z, &w[2], 4);
+                depth_one[w[0]] = op == REC_CLEAR_DS && z == 1.0f;
+            }
             if (!objs_.count(w[0])) break;   // a depth no draw tests
             const Image& t = objs_[w[0]].im;
             VkClearDepthStencilValue v; memcpy(&v.depth, &w[2], 4); v.stencil = w[3];
@@ -1887,8 +2044,20 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             } else if (live && !segs_.empty() && draw == segs_.back().last + 1) {
                 seg_end(tail_cmd_);
             }
+#ifdef __ANDROID__
+            if (live && fury_prof_mark) fury_prof_mark(cmd_, draw);
+#endif
             break;
         case REC_DRAW: {
+            // merge_runs: join the open pass where the rule holds, else end it
+            // before anything of this draw is recorded (its conversions too).
+            if (open_.cb && !(in_runs(draw) && joins(open_, draw))) close_pass();
+            if (live && !open_.cb) {   // outside the runs: where the rule would join (counted only)
+                if (prev_.cb && joins(prev_, draw)) {
+                    if (!would_first) would_first = prev_.last;
+                    would_last = draw;
+                } else note_would();
+            }
             if (draw >= REC_VARIANT_MARK) {
                 // A variant of the instanced draw: no command, its pipeline,
                 // constants and descriptor set made for select_instanced.
@@ -1994,7 +2163,12 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
 
             // An antialiased target: drawn into its twin, at pixel size.
             uint32_t msi = 0;
-            const bool with_depth = st.depth && objs_.count(st.depth);
+            bool with_depth = st.depth && objs_.count(st.depth);
+            if (with_depth && depth_noop(st.pipe, st.depth)) {   // a test that cannot fail: no attachment
+                with_depth = false;
+                dropped_depth += (dropped_depth.empty() ? "" : ", ") + std::to_string(draw);
+            }
+            if (st.depth && writes_depth(st.pipe)) depth_one[st.depth] = false;
             if (st.sx * st.sy > 1) {
                 msi = st.sx * st.sy == 2 ? 1 : st.sx * st.sy == 4 ? 2 : 0;
                 if (!g.sample_shading) msi = 0;
@@ -2080,8 +2254,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 record_instanced();
                 cmd_ = post_cmd_;
             } else {
-                auto record = [&](VkCommandBuffer c, const float blend[4]) {
-                    vkCmdBeginRendering(c, &ri);
+                auto record = [&](VkCommandBuffer c, const float blend[4], bool begin = true, bool end = true) {
+                    if (begin) vkCmdBeginRendering(c, &ri);
                     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
                     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
                     vkCmdSetViewport(c, 0, 1, &vp);
@@ -2095,8 +2269,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                     } else {
                         vkCmdDraw(c, nv, 1, 0, 0);
                     }
-                    vkCmdEndRendering(c);
-                    barrier(c);
+                    if (end) {
+                        vkCmdEndRendering(c);
+                        barrier(c);
+                    }
                 };
                 if (live && draw == blend_draw_ && !blend_cmds_.empty()) {
                     // blend_choices(): once per choice, each in its own
@@ -2107,8 +2283,25 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                             blend_sel_ = (uint32_t)k;
                     }
                     cmd_ = blend_post_cmd_;
+                    prev_ = PassKey();
                 } else {
-                    record(cmd_, st.blend);
+                    PassKey key;
+                    key.cb = cmd_; key.ntargets = st.ntargets; key.depth = st.depth; key.with_depth = with_depth;
+                    for (uint32_t i = 0; i < st.ntargets; i++) key.targets[i] = st.targets[i];
+                    key.msi = msi; key.rw = rw; key.rh = rh; key.first = key.last = draw;
+                    const bool join = open_.cb != VK_NULL_HANDLE;   // the rule held at this draw's start
+                    if (join && (open_.msi != msi || open_.rw != rw || open_.rh != rh || open_.cb != cmd_)) {
+                        err = "draw " + std::to_string(draw) + ": the merge rule's prediction does not hold";
+                        return false;
+                    }
+                    const bool keep = in_runs(draw);   // a run's draw leaves its pass open
+                    record(cmd_, st.blend, !join, !keep);
+                    if (keep) {
+                        if (!join) open_ = key;
+                        open_.last = draw;
+                    }
+                    if (!join) prev_ = key;
+                    prev_.last = draw;
                 }
             }
             if (msi) {   // the twins now hold the latest
@@ -2124,8 +2317,21 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         default: break;
         }
     }
+    close_pass();
+    note_would();
     if (live && !segs_.empty() && cmd_ != tail_cmd_ && cmd_ != frame_cmd_ && cmd_ != post_cmd_ && cmd_ != blend_post_cmd_)
         seg_end(tail_cmd_);
+    if (live && !merge_.empty()) {
+        merge_note_ = "merged " + std::to_string(merged_saved) + " pass boundaries in " + std::to_string(merged_runs) + " passes (draws " +
+                      (merged_list.empty() ? std::string("none") : merged_list) + "); the rule holds outside the runs at draws " +
+                      (would_list.empty() ? std::string("none") : would_list) + " (" + std::to_string(would_n) + " boundaries, not merged)";
+        fprintf(stderr, "player: %s\n", merge_note_.c_str());
+    }
+    if (live) {
+        depth_note_ = dropped_depth.empty() ? std::string("no depth attachment dropped")
+                                            : "depth attachment dropped (its test cannot fail) at draws " + dropped_depth;
+        fprintf(stderr, "player: %s\n", depth_note_.c_str());
+    }
     if (!live) for (auto& kv : objs_) ms_to_grid(&kv.second);   // for the dumps
     g.submit_wait();
     fprintf(stderr, "player: %u draws %s\n", drawn, live ? "recorded" : "drawn");

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- FURIA-LWP for Android: a live wallpaper (furia.lwp.FuriaWallpaperService), drawn by
+     lib/arm64-v8a/libfurialwp.so. minSdkVersion and targetSdkVersion come from
+     android/build-apk.sh (24, 36). Vulkan 1.3 is required by the renderer today
+     (0x403000). Native libraries are stored page-aligned and mapped from the APK.
+     A development build: debuggable (run-as, logs). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="furia.lwp"
+    android:versionCode="1"
+    android:versionName="0.1">
+
+    <uses-feature android:name="android.software.live_wallpaper" android:required="true" />
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x403000" android:required="true" />
+
+    <application
+        android:label="FURIA-LWP"
+        android:debuggable="true"
+        android:allowBackup="false"
+        android:extractNativeLibs="false">
+
+        <service
+            android:name=".FuriaWallpaperService"
+            android:label="FURIA-LWP"
+            android:permission="android.permission.BIND_WALLPAPER"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.wallpaper.WallpaperService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.wallpaper"
+                android:resource="@xml/wallpaper" />
+        </service>
+    </application>
+</manifest>

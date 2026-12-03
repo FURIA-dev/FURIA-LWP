@@ -1,6 +1,7 @@
 """Builds data/, what FURIA-LWP plays without GAME_DERIVED_do_not_share/:
 
   python tools/make_data.py [--out data] [--logic build/fury_logic.exe]
+                            [--spirv-tools <bin dir> | --no-spv-opt]
 
 From GAME_DERIVED_do_not_share/ (the wallpaper's own pick, wallpaper_main.cpp
 find_record: fx/modes_fx_start at 720p, fx/modes_fx1080_start at 1080p):
@@ -17,7 +18,12 @@ find_record: fx/modes_fx_start at 720p, fx/modes_fx1080_start at 1080p):
                        never plays) and the bloom history's first frame (a
                        capture of a ship; black instead). Everything else byte
                        for byte.
-  720.spv, 1080.spv    the SPIR-V, as is
+  720.spv, 1080.spv    the SPIR-V, every program through tools/spv_opt.py's
+                       exact recipe (spirv-opt and spirv-val of SPIRV-Tools
+                       v2026.4 in --spirv-tools or $SPIRV_TOOLS_BIN; no float
+                       computed, the Windows hash sets identical; on Adreno the
+                       mode 5/9/10 particle programs bin ~20x faster).
+                       --no-spv-opt: as is (as before 12-03)
   fury_menu_eq.bin     eq/fury_menu_eq.bin, as is (the menu theme's band table)
   fury.env             the parsed fury.envsettings (FuryEnv::save, through
                        fury_logic --write-env, which checks it byte for byte)
@@ -107,14 +113,28 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(root, "data"))
     ap.add_argument("--logic", default=os.path.join(root, "build", "fury_logic.exe"))
+    ap.add_argument("--spirv-tools", default=os.environ.get("SPIRV_TOOLS_BIN", ""))
+    ap.add_argument("--no-spv-opt", action="store_true")
     a = ap.parse_args()
+    exe = lambda n: os.path.join(a.spirv_tools, n + (".exe" if os.name == "nt" else ""))
+    if not a.no_spv_opt and not (a.spirv_tools and os.path.isfile(exe("spirv-opt")) and os.path.isfile(exe("spirv-val"))):
+        sys.exit("make_data: spirv-opt / spirv-val not found: --spirv-tools <bin dir> (or $SPIRV_TOOLS_BIN), or --no-spv-opt")
     g = os.path.join(root, "GAME_DERIVED_do_not_share")
     os.makedirs(a.out, exist_ok=True)
     notes = {}
     for res, stem in (("720", "fx/modes_fx_start"), ("1080", "fx/modes_fx1080_start")):
         notes[res + ".rec"] = strip(os.path.join(g, stem + ".frame.rec"), os.path.join(a.out, res + ".rec"))
-        with open(os.path.join(g, stem + ".frame.spv"), "rb") as f, open(os.path.join(a.out, res + ".spv"), "wb") as o:
-            o.write(f.read())
+        src, dst = os.path.join(g, stem + ".frame.spv"), os.path.join(a.out, res + ".spv")
+        if a.no_spv_opt:
+            with open(src, "rb") as f, open(dst, "wb") as o:
+                o.write(f.read())
+            notes[res + ".spv"] = "as recorded (--no-spv-opt)"
+        else:
+            r = subprocess.run([sys.executable, os.path.join(root, "tools", "spv_opt.py"), "opt", src, dst, "--spirv-opt",
+                                exe("spirv-opt"), "--spirv-val", exe("spirv-val"), "--recipe", "exact"], capture_output=True, text=True)
+            if r.returncode:
+                sys.exit("spv_opt.py: " + r.stdout + r.stderr)
+            notes[res + ".spv"] = "spv_opt.py --recipe exact (%d bytes recorded)" % os.path.getsize(src)
     with open(os.path.join(g, "eq", "fury_menu_eq.bin"), "rb") as f, open(os.path.join(a.out, "fury_menu_eq.bin"), "wb") as o:
         o.write(f.read())
     r = subprocess.run([a.logic, "--write-env", os.path.join(g, "extracted", "fury.envsettings"), os.path.join(a.out, "fury.env")],

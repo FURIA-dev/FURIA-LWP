@@ -196,6 +196,10 @@ public:
     // history_note: after prepare, one line saying which and why (a record
     // that fails the guard keeps it drawn).
     void keep_history(bool on) { keep_history_ = on; }
+    // Before prepare: each strip run (501 draws, the backdrop's and the start
+    // effect's) recorded as one render pass where Player::merge_runs's rule
+    // holds (default on; off: a pass a draw, as before 12-03).
+    void merge_strips(bool on) { merge_strips_ = on; }
     bool history_skipped() const { return history_skipped_; }
     const std::string& history_note() const { return history_note_; }
     // With clouds: the pair draw 1 reads (indices of the clouds loaded), from
@@ -322,7 +326,7 @@ public:
 private:
     FuryBackdrop logic_;
     FuryEffects eff_;
-    bool keep_history_ = false, history_skipped_ = false;
+    bool keep_history_ = false, history_skipped_ = false, merge_strips_ = true;
     std::string history_note_;
     Player::Patch* trail_ = nullptr;     // draw 2 (per frame: its fc2 is the trail toggle's)
     float rec_trail_[4]{};               // draw 2's fc2 as recorded (Feedback 0.647)

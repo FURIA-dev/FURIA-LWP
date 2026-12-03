@@ -429,6 +429,14 @@ bool FuryScene::prepare(Player& player, bool fx, std::string& err)
     std::vector<Player::Carry> carry;
     if (eff_.glow) carry.push_back({ glow_from, glow_to });
     if (eff_.bloom && !history_skipped_) carry.push_back({ hist, hist_prev });
+    // The strip runs (the backdrop's and the start effect's alternatives, found
+    // by shape in parse_alts): each one render pass where Player's rule holds
+    // (Player::merge_runs, checked draw by draw as the frame is built).
+    std::vector<Player::Segment> runs;
+    if (merge_strips_)
+        for (const Alts* a : { &bd_, &st_ })
+            if (a->strips.draw) runs.push_back({ a->strips.draw, a->strips.draw + kFxStrips - 1 });
+    player.merge_runs(runs);
     if (!player.prepare(at(kDraws) + start_extra_, err, per_frame, carry, segments, reads)) return false;
     bd_mask_ = st_mask_ = 0;
     fx_mask_ = main_bit_;   // the frame's own draws, before any step

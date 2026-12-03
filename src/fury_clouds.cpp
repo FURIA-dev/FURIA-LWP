@@ -5,7 +5,9 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef _WIN32
 #include <windows.h>   // MultiByteToWideChar
+#endif
 
 // rsx_rd_half_be: exponent 0 gives a signed zero, 31 inf/NaN, else rebiased.
 static float half_be(const uint8_t* p)
@@ -24,7 +26,11 @@ static bool load_one(const std::wstring& path, std::vector<FuryCloudPoint>& out,
 {
     uint32_t count = 0, data = 0;
     if (!fury_read_cloud_header(path, box, count, data, err)) return false;
+#ifdef _WIN32
     FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    FILE* f = fury_wfopen(path, "rb");
+#endif
     if (!f) { err = "cannot open"; return false; }
     std::vector<uint8_t> b((size_t)count * 16);
     const bool ok = fseek(f, (long)data, SEEK_SET) == 0 && fread(b.data(), 1, b.size(), f) == b.size();
@@ -51,8 +57,12 @@ bool FuryClouds::load(const std::string& dir, std::string& err)
     names.assign(kFuryCloudNames, kFuryCloudNames + 19);
     for (int i = 0; i < 19; i++) {
         const std::string path = dir + "/" + kFuryCloudNames[i] + ".points2";
+#ifdef _WIN32
         std::wstring w(path.size(), L'\0');   // the folder may be any name the ANSI code page holds
         w.resize((size_t)MultiByteToWideChar(CP_ACP, 0, path.c_str(), (int)path.size(), &w[0], (int)w.size()));
+#else
+        const std::wstring w(path.begin(), path.end());   // ASCII names (kFuryCloudNames) under an ASCII folder
+#endif
         std::string why;
         if (!load_one(w, points[i], boxes[i], why)) { err = path + ": " + why; return false; }
     }

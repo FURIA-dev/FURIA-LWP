@@ -126,6 +126,10 @@
 //                           glow, band, scanlines, bloom by a new player and
 //                           scene that take the old ones' state, the rest in
 //                           place (FuryScene::update_effects); repeatable
+//   --keep-depth            draw 1 keeps its depth attachment though its test cannot
+//                           fail (Player::drop_dead_depth(false)), as before 12-04
+//   --no-merge              each strip run drawn a pass a draw, as before 12-03
+//                           (FuryScene::merge_strips(false); stderr says what merged)
 //   --keep-history          the bloom history (Photo Mode's motion blur, weighed
 //                           0 by draw 25) drawn and carried as recorded; by
 //                           default left out when the record shows it dead
@@ -209,6 +213,7 @@ static bool apply_spec(FuryEffects& e, const std::string& spec)
 int main(int argc, char** argv)
 {
     bool fx = false, fx_off = false, recorded = false, check = false, hold = false, post_check = false, keep_history = false;
+    bool no_merge = false, keep_depth = false;
     std::string post_path, timeline_path, hash_path, consts_path;
     int hash_every = 1;
     bool no_start_fx = false, start_fx = false;
@@ -262,6 +267,8 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--start-seed") && i + 1 < argc) start_seed = (int32_t)strtoul(argv[++i], nullptr, 0);
         else if (!strcmp(argv[i], "--post-check")) post_check = true;
         else if (!strcmp(argv[i], "--keep-history")) keep_history = true;
+        else if (!strcmp(argv[i], "--no-merge")) no_merge = true;
+        else if (!strcmp(argv[i], "--keep-depth")) keep_depth = true;
         else if (!strcmp(argv[i], "--consts") && i + 1 < argc) consts_path = argv[++i];
         else if (!strcmp(argv[i], "--effects") && i + 1 < argc) {
             if (!eff.load_ini(argv[++i])) { fprintf(stderr, "fury_frames: --effects %s: cannot read\n", argv[i]); return 2; }
@@ -347,6 +354,8 @@ int main(int argc, char** argv)
         FuryScene* scene = scene_up.get();
         scene->set_effects(eff);
         scene->keep_history(keep_history);
+        scene->merge_strips(!no_merge);
+        player->drop_dead_depth(!keep_depth);
         {
             std::string off;
             for (int i = 0; FuryEffects::kKeys[i]; i++)
@@ -497,6 +506,8 @@ int main(int argc, char** argv)
                         std::unique_ptr<FuryScene> ns(new FuryScene);
                         ns->set_effects(e);
                         ns->keep_history(keep_history);
+                        ns->merge_strips(!no_merge);
+                        np->drop_dead_depth(!keep_depth);
                         bool ok2 = np->load(argv[1], argv[2], err, kLiveRing);
                         std::string skipped;
                         if (ok2 && !recorded)

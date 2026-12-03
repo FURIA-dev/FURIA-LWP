@@ -1,9 +1,16 @@
-// Vulkan entry points, loaded from vulkan-1.dll at run time (no SDK, no
-// import library). VK_GLOBAL / VK_INSTANCE / VK_DEVICE list what the player
-// uses; vk_load_* fill them in.
+// Vulkan entry points, loaded from vulkan-1.dll (Android: libvulkan.so) at
+// run time (no SDK, no import library). VK_GLOBAL / VK_INSTANCE / VK_DEVICE
+// list what the player uses; vk_load_* fill them in. The surface's entry
+// point is the platform's (VK_SURFACE_CREATE): Win32 or Android.
 #pragma once
 #define VK_NO_PROTOTYPES
+#ifdef __ANDROID__
+#define VK_USE_PLATFORM_ANDROID_KHR
+#define VK_SURFACE_CREATE(X) X(vkCreateAndroidSurfaceKHR)
+#else
 #define VK_USE_PLATFORM_WIN32_KHR
+#define VK_SURFACE_CREATE(X) X(vkCreateWin32SurfaceKHR)
+#endif
 #include <vulkan/vulkan.h>
 
 #define VK_GLOBAL(X) \
@@ -14,7 +21,7 @@
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
     X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceFeatures2) \
     X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties) \
-    X(vkCreateWin32SurfaceKHR) X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
+    VK_SURFACE_CREATE(X) X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) \
     X(vkGetPhysicalDeviceSurfacePresentModesKHR)
 
@@ -47,6 +54,6 @@ VK_INSTANCE(VK_DECLARE)
 VK_DEVICE(VK_DECLARE)
 #undef VK_DECLARE
 
-bool vk_load_global();                  // false: no vulkan-1.dll
+bool vk_load_global();                  // false: no vulkan-1.dll (libvulkan.so)
 void vk_load_instance(VkInstance inst);
 void vk_load_device(VkDevice dev);

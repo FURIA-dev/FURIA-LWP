@@ -22,6 +22,73 @@ is the slim landing page, `docs/USER_GUIDE.md` the guide, `LICENSE` 0BSD.
 Tracked files hold no user name or machine path: `$FURIA_REF` (the FURIA
 checkout), `$FURIA_WORK` (evidence and dump folders, not in the repo).
 
+**Android (started 12-03, uncommitted):** `android/` builds `furia.lwp`,
+a standard `WallpaperService` around the same `src/` core (guards only;
+the Windows exes stay identical but for the PE stamp). `android/README.md`
+has the build. Toolchain used in place, read-only: `$FURIA_ANDROID` (the
+user's Android port of FURIA: NDK sysroot, SDK tools, debug key, adb) and
+`$FURIA_REF/toolchain/llvm`; no Gradle. Stage 1 done on the user's Fold6
+(Android 16, Adreno 750, Vulkan 1.3; 1856x2160, pre-rotated 270): the
+backdrop draws in the picker's preview, 720p record, cover-cropped (52%
+of the width shows), FIFO + our 60 fps clock, hidden = 0 frames, 0% CPU.
+- **GPU cost, solved 12-03 (uncommitted).** Fold6, 720p, seed-pinned,
+  cooled, timestamps at pass ends (`android/prof_run.sh`, switches in
+  the app's `files/prof.txt`; evidence `$FURIA_WORK/furia_android_1203/`
+  `profile`, `strips`, `particles`, `binning`, `spvopt`). Before: static
+  9.5 ms a frame, morph modes 10 / 9 27 / 35, dynamic 26-57, a glitch
+  strip run +19-26: 19-36 fps at the full 680 MHz. Now every mode 8.5-10
+  ms, 60.0 fps with the GPU at its lowest clock (231 MHz), start-up
+  0.68 s, process CPU 8.5% of a core. Three changes, all shared with
+  Windows, each with the 12 `fury_frames --hash` sets identical before
+  and after (roll, op27, op2E, start27, dyn, morph; both sizes):
+  - **Strip runs in one render pass** (`renderer.md`, the merge rule;
+    `--no-merge`, Android `merge=0`): 501 passes of one quad, each a
+    whole 2x load / store, were 18.8-22.5 ms; now 0.9-2.2. PC: strip
+    frames 5.5 -> 1.2 ms.
+  - **Draw 1 without its dead depth attachment** (`--keep-depth`,
+    `depth_drop=0`): the 2x D32 load / store was ~12.5 ms.
+  - **`data/*.spv` through `tools/spv_opt.py --recipe exact`**, run by
+    `make_data.py` (`--spirv-tools <bin>` or `$SPIRV_TOOLS_BIN`; refuses
+    without, unless `--no-spv-opt`). The cause of the heavy modes: the
+    unoptimised translated vertex programs of modes 5, 9, 10 as Adreno's
+    compiler takes them (11 ms in binning, ~15 more per bin; mode 11's
+    program, as large, was cheap; swapping programs moves the cost, the
+    content and the clipper do not). The recipe computes no float:
+    inlining, store forwarding, SSA, unrolling, scalar replacement, dead
+    code, our own integer-only fold; no `-O`, no folding or simplifying
+    pass (those reassociate floats). SPIRV-Tools v2026.4 (ef96ed7,
+    Apache-2.0), headers 4965431, source at `$FURIA_WORK/spirv-tools-src`
+    (the user approved the download; the main session made it), built
+    into `spirv-tools-build`; not in the repo (40 MB): decide.
+  - fx / start / mode suites 55/55 on merge + depth; they play the
+    captures' own `.spv`, so the hash sets are the proof for `data/`.
+  - Not done: the port-backend A/B (`fury_ab`) after these (replay path
+    untouched); an old-against-new frame comparison on the phone (no bit
+    reference there); 1080p on the phone; furia-lwp.exe's cost on the PC
+    with the new data. Small, exact, open: a twin clear for the
+    conversion before draw 1 (<= 0.4 ms). The per-point vertex split is
+    not needed.
+- Not run: the wallpaper actually set (the user does that; never by us),
+  two Engines, fold / rotation / resize, 120 Hz, the logic's bits under
+  bionic and clang.
+- **The user (12-03): on Android low battery drain and GPU load come
+  first**; "it doesn't matter on a PC", it does on a phone. Exact where
+  it is free, then Android-only savings (lighter passes) are
+  legitimate; propose them with their visible cost. Limits (the user):
+  720p with the game's 2x MSAA is the minimum resolution, never below;
+  the 30 fps mode can come later, not a priority: ours, parked 11-26
+  ("Next" 11; the game's 30 fps mode is its own post chain and runner,
+  `background_logic.md`, not the 60 fps chain at half rate).
+- The user: tray and settings go into the wallpaper's settings activity;
+  converter and extractor stay Windows-only for now (models pushed over
+  adb into `Android/data/furia.lwp/files/models/`, never in the APK);
+  oldest Android possible later (minSdk 24 builds; the floor is the
+  renderer's Vulkan 1.3: render passes, then 32-bit, which needs an NDK
+  download); other aspect ratios with the camera work.
+- The phone is the user's own: only our package, no settings, no "Set
+  wallpaper". adb sees it only after its server restarts once.
+  Evidence: `$FURIA_WORK/furia_android_1203/`.
+
 Run tools from this folder's root. `tools/build.sh` builds everything
 (MinGW-w64 g++ 14, CMake, Ninja). Rules, checks, roles and shell traps:
 `CLAUDE.md`.
