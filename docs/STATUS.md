@@ -22,10 +22,11 @@ is the slim landing page, `docs/USER_GUIDE.md` the guide, `LICENSE` 0BSD.
 Tracked files hold no user name or machine path: `$FURIA_REF` (the FURIA
 checkout), `$FURIA_WORK` (evidence and dump folders, not in the repo).
 
-**Android: in progress, section "Android" below.** `main` (0b393ea,
-12-03) has stage 1 and three shared GPU savings; no release since 1.0.1
-(its zip has the old `.spv` and none of the savings). Uncommitted: the
-settings screen and app, the conversions' DONT_CARE load.
+**Android: in progress, section "Android" below.** `main` (072f597,
+12-03) has Android 1.0.5 and the shared savings; no release since 1.0.1
+(its zip has the old `.spv` and none of them). Next: the user guide's
+Android section, then the 1.0.5 releases (Windows zip, the APK signed
+by the user with their key).
 
 Run tools from this folder's root. `tools/build.sh` builds everything
 (MinGW-w64 g++ 14, CMake, Ninja). Rules, checks, roles and shell traps:
@@ -89,7 +90,7 @@ the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
     programs moves the cost, content and clipper do not; mode 11's, as
     large, was cheap; why, unknown). PC: +-0.02 ms, NVIDIA does it
     itself.
-  - uncommitted: colour twin / grid conversions load DONT_CARE (gain on
+  - in 072f597: colour twin / grid conversions load DONT_CARE (gain on
     the phone not measured, ~0.2-0.4 ms expected).
   Left per frame: draw 1 3-6 ms, the 20 frame draws 2.2-2.7,
   conversions ~0.9, present 0.3-0.4. The rule that merged the strips
@@ -97,7 +98,7 @@ the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
 - **Memory:** 462 MB PSS while built (released when hidden long: Next 2)
   (graphics 316: swapchains 64 + 37, our images and clouds 199; native
   100).
-- **Settings screen and app** (12-03, uncommitted, version 0.2):
+- **Settings screen and app** (12-03, in 072f597, version 0.2):
   `SettingsActivity` (launcher alias, the preview's settings button,
   app info), `files/settings.ini` in the Windows format and keys, no
   permission in the APK until 0.4 (the condition for hiding the icon
@@ -110,7 +111,7 @@ the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
   Windows. Nothing ticked plays Fury. No icon image yet. Windows-side
   settings code is copied with comments naming its functions, not
   shared (`src/` untouched).
-  **0.3 (12-03, uncommitted), by the user's review of 0.2 ("everything
+  **0.3 (12-03, in 072f597), by the user's review of 0.2 ("everything
   works", changes apply at once: pushed by one call, nothing polled):**
   system accent on controls (Material theme, `system_accent1` on 31+,
   holo blue below), a divider per section, only the switch toggles.
@@ -124,7 +125,7 @@ the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
   (list in `android/README.md`'s terms: dialog, seed, sync, revoked
   tree, accent on One UI). Suzanne's licence unconfirmed before a
   public APK.
-  **0.4 (12-03, uncommitted): device audio**, `[music] source=pc` (the
+  **0.4 (12-03, in 072f597): device audio**, `[music] source=pc` (the
   Windows key), row "Audio playing on this phone", never default.
   `Visualizer(0)` waveform snapshots (8-bit, largest size, max rate,
   ~20 Hz) through a copy of `FuryAnalyser` (`jni/furia_audio.cpp`:
@@ -167,7 +168,7 @@ the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
 
 **Next**
 1. The owed device checks, when the user says the phone is free.
-2. Memory releases, built 12-03 (0.5, uncommitted; `MemoryRelease.java`,
+2. Memory releases, built 12-03 (0.5, in 072f597; `MemoryRelease.java`,
    README "Memory"). (b) the renderer goes at deep idle or after
    `free_after_minutes` of screen off (non-wakeup alarm, late in doze):
    PSS 263 -> 48 MB measured with a 20 s hook; return rebuilt in 987
@@ -183,7 +184,7 @@ the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
    above were working builds); its release asset
    `FURIA-LWP-1.0.5-android-arm64.apk`. Windows has no version in the
    exe: `stage_release.py`'s argument.
-3. Built 12-03 (0.6, uncommitted), all 12 hash sets identical
+3. Built 12-03 (0.6, in 072f597), all 12 hash sets identical
    (`furia_android_1203/opt3/`): a twin clear before draw 1 (720p
    only; `--no-twin-clear`, `twin_clear=0`); DONT_CARE loads on the
    full-target draws proven at prepare (`renderer.md`; `--keep-load`,
@@ -193,7 +194,7 @@ the renderer's Vulkan 1.3. The user's Fold6 is the only device: Android
    `prof_run.sh`, i.e. the screen: command lines in the engineer's
    report, r20-r23). The cache gives no start gain seen (rebuild 1020
    ms with it at 1080p, 987 before): Adreno keeps its own.
-   **Build time (0.7, uncommitted; the user saw the ~1 s frozen frame
+   **Build time (0.7, in 072f597; the user saw the ~1 s frozen frame
    after a release at 5 min; the last frame stays up, not black).**
    Split (`build:` log lines; PC: `FURY_TIME_LOG=<file>`), phone start
    1406 ms: 32 pipelines 748 (driver; the 4 instanced particle ones
