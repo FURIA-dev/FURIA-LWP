@@ -4,7 +4,7 @@ WipEout HD Fury's menu backdrop as an animated Windows desktop background:
 the particle ships, camera shots, morphs, glitches and music reaction of
 `BackgroundAnimFury`, drawn natively with Vulkan to match the game 1:1.
 
-Windows 10 or 11, a Vulkan-capable GPU. Not the game, not a port of it, not
+Windows 10/11 or Android, a Vulkan-capable GPU. Not the game, not a port of it, not
 an emulator, and no game files are included.
 
 > **Work in progress.** It matches the game, but it is not fully optimised
