@@ -54,11 +54,12 @@ own captures and the FURIA tree (`FURIA_REF`).
 
 ## How it was made
 
-Directed by FURIA-dev and written with Claude Code: Claude Fable 5.2 at
-medium effort as the project's overseer (architecture, briefs, review,
-documents) and Claude Opus 5.5 at medium effort as its engineer
-(`CLAUDE.md`, `.claude/agents/engineer.md`). FURIA itself runs the same
-pair at high / extra-high and extra-high effort.
+It's vibecoded. ***DUH.***
+In all seriousness, this was made by extracting and reimplementing everything
+that sits under WipEout HD/Fury's `BackgroundAnimFury` function, the one that drives the background.
+All the work is based on FURIA, my upcoming WipEout HD/Fury hybrid recomp. 
+The first 10% of the work was Opus 5.5 on Medium effort, the rest is all Fable 5.2 on Medium
+as an overseer and Opus 5.5 on Extra as the "engineer" which is nearly the same setup FURIA uses. 
 
 ## Credits
 
