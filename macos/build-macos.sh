@@ -159,6 +159,7 @@ cp "$FINAL_SAVER" "$SAVER/Contents/MacOS/FURIA-LWP"
 sed "s|<string>10.14</string>|<string>$MIN_PLIST_VER</string>|" "$ROOT/macos/ScreenSaver-Info.plist" > "$SAVER/Contents/Info.plist"
 cp -R "$APP/Contents/Resources/data" "$SAVER/Contents/Resources/"
 cp -R "$APP/Contents/Resources/examples" "$SAVER/Contents/Resources/"
+bash "$ROOT/macos/make-thumbnails.sh" "$APP/Contents/MacOS/furia-lwp" "$SAVER/Contents/Resources"
 # Local builds need no signing identity. Distributors set their Developer ID identity.
 if [[ -n ${CODE_SIGN_IDENTITY:-} ]]; then
     codesign --force --sign "$CODE_SIGN_IDENTITY" "$APP"

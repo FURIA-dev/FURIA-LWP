@@ -30,7 +30,11 @@ with `data/` and the three example models. The build writes only to `build/`.
 Run `bash macos/install.sh` to install both for the current user and download
 the model pack from Internet Archive. Python 3 is needed for the download;
 `--no-models` skips it. Existing app/saver bundles and model files are preserved.
-See [setup](../docs/SETUP.md) for offline models and screensaver selection.
+The installer also seeds the legacy screensaver sandbox, which has a separate
+model folder and settings file under
+`~/Library/Containers/com.apple.ScreenSaver.Engine.legacyScreenSaver/Data/Library/Application Support/FURIA-LWP/`.
+Existing sandbox files are preserved. See [setup](../docs/SETUP.md) for offline
+models, screensaver selection, and copying additional models into the sandbox.
 
 - **Architecture overrides:** `ARCH=arm64` (default on Apple Silicon, macOS 11.0+),
   `ARCH=x86_64` (macOS 10.14 Mojave+), or `ARCH=universal` (fat `arm64` + `x86_64`
@@ -144,3 +148,15 @@ Open `build/macos/FURIA-LWP.app` (or copy it to `/Applications`).
 - `src/fury_scene.*`, `src/fury_logic.*`, `src/fury_clouds.*`, and
   `src/fury_models.*` remain completely shared and unmodified across all three
   platforms.
+
+## Gallery thumbnail
+
+The build generates `thumbnail.png` and `thumbnail@2x.png` before signing.
+With a local ship pack, these show a rendered Fury ship; without one, they
+show FURIA-LWP branding. Generated artwork remains local build output.
+`FURIA_THUMBNAIL_MODEL` chooses another local `.points2` file, and
+`FURIA_THUMBNAIL_IMAGE` supplies an existing image.
+
+Some macOS versions retain an older gallery thumbnail in their per-user
+wallpaper cache even after the bundle artwork changes. The gallery tile is
+separate from the live preview and does not select which models are loaded.

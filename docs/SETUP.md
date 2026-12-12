@@ -61,8 +61,22 @@ replacing it automatically.
 Open FURIA-LWP for wallpaper. For the screensaver, open macOS screen saver
 settings, select **FURIA-LWP**, and use the system preview. macOS controls
 activation and password protection. The screensaver uses the shared Metal
-renderer and model folder. Open the wallpaper app's Settings to choose models
-and effects.
+renderer. macOS runs legacy screen savers in a sandbox with a separate model
+folder and settings file; the installer seeds both from the wallpaper setup
+without replacing existing files. Open the wallpaper app's Settings to choose
+models and effects. To copy new model files into the screensaver sandbox later,
+run the following from the source checkout:
+
+```sh
+python3 tools/seed_macos_screensaver.py \
+  "$HOME/Library/Application Support/FURIA-LWP/models" \
+  "$HOME/Library/Application Support/FURIA-LWP/settings.ini" \
+  "$HOME/Library/Containers/com.apple.ScreenSaver.Engine.legacyScreenSaver/Data/Library/Application Support/FURIA-LWP"
+```
+
+Existing screensaver settings are preserved. For manual installation, copy ship
+folders into the sandbox path above under `models/`; keep its model selection
+pointed at the ship folders rather than `Examples/`.
 
 ## Windows
 
