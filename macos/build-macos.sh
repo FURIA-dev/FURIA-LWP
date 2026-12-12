@@ -75,13 +75,13 @@ build_slice() {
 
     run_cc "$ROOT/macos/furia_settings.cpp" "$obj/furia_settings.o" clang++ "${cxxflags[@]}"
 
-    local mm_srcs=(furia_metal_player furia_audio furia_renderer furia_settings_window furia_main)
+    local mm_srcs=(furia_metal_player furia_audio furia_renderer furia_settings_window furia_main furia_screensaver)
     for f in "${mm_srcs[@]}"; do
         run_cc "$ROOT/macos/$f.mm" "$obj/$f.o" clang++ "${objcxxflags[@]}"
     done
 
     local fail=0
-    for pid in "${pids[@]}"; do
+    for pid in ${pids[@]+"${pids[@]}"}; do
         wait "$pid" || fail=1
     done
     (( fail == 0 )) || die "compilation failed ($slice_arch)"
@@ -89,7 +89,9 @@ build_slice() {
     local objs=()
     for f in "${core_srcs[@]}"; do objs+=("$obj/$f.o"); done
     objs+=("$obj/furia_settings.o")
-    for f in "${mm_srcs[@]}"; do objs+=("$obj/$f.o"); done
+    for f in "${mm_srcs[@]}"; do
+        [[ $f == furia_screensaver ]] || objs+=("$obj/$f.o")
+    done
 
     clang++ -arch "$slice_arch" "-mmacosx-version-min=$deploy" "${objs[@]}" \
         -framework Metal \
@@ -101,6 +103,15 @@ build_slice() {
         -framework CoreAudio \
         -framework Foundation \
         -o "$bin"
+
+    local saver_objs=()
+    for f in "${core_srcs[@]}" furia_settings furia_metal_player furia_audio furia_renderer furia_screensaver; do
+        saver_objs+=("$obj/$f.o")
+    done
+    clang++ -bundle -arch "$slice_arch" "-mmacosx-version-min=$deploy" "${saver_objs[@]}" \
+        -framework ScreenSaver -framework Metal -framework QuartzCore -framework Cocoa \
+        -framework CoreGraphics -framework ImageIO -framework IOKit -framework CoreAudio -framework Foundation \
+        -o "$OUT/furia-saver-$slice_arch"
 }
 
 echo "root:   $ROOT"
@@ -114,10 +125,13 @@ if [[ $ARCH == "universal" ]]; then
     step "creating universal binary (arm64 + x86_64)"
     lipo -create "$OUT/furia-lwp-arm64" "$OUT/furia-lwp-x86_64" -output "$OUT/furia-lwp-universal"
     FINAL_BIN="$OUT/furia-lwp-universal"
+    lipo -create "$OUT/furia-saver-arm64" "$OUT/furia-saver-x86_64" -output "$OUT/furia-saver-universal"
+    FINAL_SAVER="$OUT/furia-saver-universal"
     MIN_PLIST_VER="10.14"
 else
     build_slice "$ARCH"
     FINAL_BIN="$OUT/furia-lwp-$ARCH"
+    FINAL_SAVER="$OUT/furia-saver-$ARCH"
     [[ $ARCH == "x86_64" ]] && MIN_PLIST_VER="${MACOSX_DEPLOYMENT_TARGET:-10.14}" || MIN_PLIST_VER="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 fi
 
@@ -139,7 +153,17 @@ if [[ -d $ROOT/examples ]]; then
     done
 fi
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+SAVER=$OUT/FURIA-LWP.saver
+mkdir -p "$SAVER/Contents/MacOS" "$SAVER/Contents/Resources"
+cp "$FINAL_SAVER" "$SAVER/Contents/MacOS/FURIA-LWP"
+sed "s|<string>10.14</string>|<string>$MIN_PLIST_VER</string>|" "$ROOT/macos/ScreenSaver-Info.plist" > "$SAVER/Contents/Info.plist"
+cp -R "$APP/Contents/Resources/data" "$SAVER/Contents/Resources/"
+cp -R "$APP/Contents/Resources/examples" "$SAVER/Contents/Resources/"
+# Local builds need no signing identity. Distributors set their Developer ID identity.
+if [[ -n ${CODE_SIGN_IDENTITY:-} ]]; then
+    codesign --force --sign "$CODE_SIGN_IDENTITY" "$APP"
+    codesign --force --sign "$CODE_SIGN_IDENTITY" "$SAVER"
+fi
 
 step "done"
 echo "built: $APP"

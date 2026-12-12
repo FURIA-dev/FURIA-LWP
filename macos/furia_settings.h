@@ -54,6 +54,9 @@ bool macos_settings_save(const std::string& path, const MacSettings& s);
 
 // Standard paths on macOS.
 std::string macos_exe_path();
+// ScreenSaver.framework runs bundles inside a system host executable.
+void macos_set_resource_dir(const std::string& directory);
+bool macos_is_screensaver_host();
 std::string macos_app_support_dir();
 std::string macos_settings_path();
 std::string macos_data_dir();        // directory containing 720.rec, 720.spv, fury.env, fury_menu_eq.bin

@@ -107,7 +107,7 @@
     <string name="sec_models">Models</string>
     <string name="models_from_folder">Models from %1$s: one folder per set, the .points2 files in it (made on Windows by the converter or the extractor, then copied there).</string>
     <string name="models_from_legacy">Models from %1$s (the old place; it is used until you pick a model folder below).</string>
-    <string name="models_from_examples">No model in the model folder: the built-in examples play.</string>
+    <string name="models_from_examples">No model in the model folder: bundled models play.</string>
     <string name="models_none_found">No models found there.</string>
     <string name="models_all_play">Neither the chosen models nor Fury are here: every model of the folder plays.</string>
     <string name="models_root_files">(models folder)</string>
@@ -143,16 +143,16 @@
     <!-- Default, about -->
     <string name="sec_other">Other</string>
     <string name="credits">Credits</string>
-    <string name="credits_text">FURIA-LWP, by FURIA-dev. An unofficial fan project: not affiliated with or endorsed by Sony Interactive Entertainment. No game files are included.\n\nExample models, converted to point clouds:\n• Spot, by Keenan Crane (CC0)\n• 3DBenchy, by Creative Tools (public domain)\n• Suzanne, by Willem-Paul van Overbruggen, from Blender (GPL v2 or later)\n\nBuilt with zlib, glslang, SPIRV-Tools and Vulkan-Headers. Source and licences: github.com/FURIA-dev/FURIA-LWP</string>
+    <string name="credits_text">FURIA-LWP, by FURIA-dev. An unofficial fan project: not affiliated with or endorsed by Sony Interactive Entertainment. Model pack source: archive.org/details/futuristicshipmodels. Models are fetched when building this version; examples remain available if the pack is unavailable.\n\nExample models, converted to point clouds:\n• Spot, by Keenan Crane (CC0)\n• 3DBenchy, by Creative Tools (public domain)\n• Suzanne, by Willem-Paul van Overbruggen, from Blender (GPL v2 or later)\n\nBuilt with zlib, glslang, SPIRV-Tools and Vulkan-Headers. Source and licences: github.com/FURIA-dev/FURIA-LWP</string>
     <string name="model_folder">Model folder</string>
     <string name="model_folder_none">No folder picked</string>
     <string name="model_folder_unavailable">%1$s (unavailable)</string>
-    <string name="model_folder_text">Pick a root folder that will contain the model sub-folders. If no models are found, a test one will be copied to an \"Examples\" folder that will be created if needed.</string>
+    <string name="model_folder_text">Pick a root folder that will contain the model sub-folders. If no models are found, the bundled models will be copied here. Existing model files are preserved.</string>
     <string name="model_folder_choose">Choose</string>
     <string name="model_folder_confirm">Confirm selection</string>
     <string name="model_folder_no_picker">This phone has no folder picker.</string>
     <string name="model_folder_unreadable">The model folder cannot be read: the last models copied from it stay in use.</string>
-    <string name="model_folder_no_create">Could not create the Examples folder or copy the examples there; the built-in examples play until models are in the folder.</string>
+    <string name="model_folder_no_create">Could not copy the bundled models here; built-in models play until models are in the folder.</string>
     <string name="info_model_folder">The folder your models are in, with one sub-folder per set (as models/ on Windows). Its .points2 files are copied into the app when the settings open, when the wallpaper starts and when you pick it; delete or add files there with any file manager. Default keeps it.</string>
     <string name="restore_defaults">Default</string>
     <string name="info_restore_defaults">Restores the game\'s settings: every effect on, the menu theme, Fury, the game\'s timings and colours. The resolution, the battery saver pause and the app icon stay as they are.</string>

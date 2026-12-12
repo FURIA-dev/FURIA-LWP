@@ -1,7 +1,7 @@
 # FURIA-LWP for macOS
 
 WipEout HD Fury's menu backdrop (`BackgroundAnimFury`) as a native macOS desktop
-background, running the shared `src/` simulation core directly on **pure native
+background and native screensaver, running the shared `src/` simulation core directly on **pure native
 Metal** (no MoltenVK, no Vulkan SDK, no third-party dependencies).
 
 ## Requirements
@@ -24,8 +24,13 @@ packages, no MoltenVK, no `glslc` / `glslang`):
 bash macos/build-macos.sh
 ```
 
-Output: `build/macos/FURIA-LWP.app` (self-contained bundle with `data/` and the
-three example models from `examples/`). Nothing is written outside `build/`.
+Outputs: `build/macos/FURIA-LWP.app` and `build/macos/FURIA-LWP.saver`, each
+with `data/` and the three example models. The build writes only to `build/`.
+
+Run `bash macos/install.sh` to install both for the current user and download
+the model pack from Internet Archive. Python 3 is needed for the download;
+`--no-models` skips it. Existing app/saver bundles and model files are preserved.
+See [setup](../docs/SETUP.md) for offline models and screensaver selection.
 
 - **Architecture overrides:** `ARCH=arm64` (default on Apple Silicon, macOS 11.0+),
   `ARCH=x86_64` (macOS 10.14 Mojave+), or `ARCH=universal` (fat `arm64` + `x86_64`
@@ -105,6 +110,10 @@ Open `build/macos/FURIA-LWP.app` (or copy it to `/Applications`).
   (or `models/` in a repository checkout when present; overridden by
   `FURY_MODELS_DIR`). If empty on first launch, the three example models from
   `examples/` are copied into `Examples/` so the wallpaper never starts blank.
+  - The installer downloads 102 ready-to-use models from
+    [Internet Archive](https://archive.org/details/futuristicshipmodels), verifies
+    the pinned checksum, and preserves existing model files. If unavailable,
+    [manual installation](../docs/SETUP.md#manual-model-installation) works too.
   - To extract ships from your own copy of WipEout HD Fury on macOS, run
     `python3 extract_game_models.py <archive.psarc | game folder>` and copy the
     resulting `models/Fury` / `models/HD` folders into the models folder

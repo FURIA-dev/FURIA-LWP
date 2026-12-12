@@ -111,20 +111,25 @@ set, `.points2` files at any depth. Its URI is in the app's SharedPreferences (`
   applied before the next frame, as a settings change.
 - **Root, in this order:** a folder stored: its mirror when it holds a model; no folder
   stored: the old `Android/data/furia.lwp/files/models/` when it holds a model (versions
-  up to 0.2 read there); else the examples, copied from the APK to
-  `files/examples/Examples/`. Never black for lack of models.
+  up to 0.2 read there); else the bundled models, copied from the APK to
+  `files/examples/` (the three examples are under `Examples/`). Never black for lack of models.
 - **First start** (no folder stored): the settings screen opens on the folder dialog
   (Choose: the picker, the dialog stays; Confirm selection: once a folder is picked).
   Back dismisses it until the next start of the screen. The row "Model folder" (above
   Default) opens it again.
-- **On confirm:** a tree with no `.points2` anywhere gets an `Examples` folder (made if not
-  there) with the three examples; a tree with any model is left as it is. A provider that
-  cannot make the folder or take the files: a message, the built-in examples play.
+- **On confirm:** a tree with no `.points2` anywhere is seeded with the bundled
+  Internet Archive pack, or the three examples when the pack is unavailable.
+  A tree with any model is preserved. A provider that cannot accept files gets
+  a message; the built-in models remain available.
 - **Examples:** `examples/` at the repository root (3dbenchy: public domain; spot: CC0;
   suzanne: GPL v2 or later; their own licences, not the repository's; credits, sources
   and the `convert_model.py` lines in `examples/README.md`; ~2.5 MB), packed as
-  `assets/examples/` by `build-apk.sh`, which fails without them. No other model goes in
-  the APK; `models/` is ignored by git.
+  `assets/examples/` by `build-apk.sh`, which fails without them. By default the build also downloads the checksum-pinned
+  [Internet Archive pack](https://archive.org/details/futuristicshipmodels) into
+  a temporary directory under `build/` and packs it as `assets/models/`. Set
+  `FURIA_SKIP_MODELS=1` for an examples-only APK. A download failure also uses
+  examples. Downloaded models remain ignored by git; the installed app needs
+  no Internet permission. See [setup](../docs/SETUP.md) for manual installation.
 
 ## Build
 

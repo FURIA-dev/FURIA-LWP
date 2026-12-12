@@ -16,6 +16,8 @@
 
 namespace {
 
+std::string resource_dir;
+
 std::string trim(const std::string& s)
 {
     const size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
@@ -460,6 +462,15 @@ std::string macos_exe_path()
     return real_path_or(buf);
 }
 
+void macos_set_resource_dir(const std::string& directory)
+{
+    // All ScreenSaverView creation is on AppKit's main thread. Set once before
+    // the first renderer starts; subsequent views must not race its readers.
+    if (resource_dir.empty()) resource_dir = directory;
+}
+
+bool macos_is_screensaver_host() { return !resource_dir.empty(); }
+
 std::string macos_app_support_dir()
 {
     const char* home = getenv("HOME");
@@ -482,6 +493,7 @@ static bool has_data_files(const std::string& d)
 std::string macos_data_dir()
 {
     if (const char* e = getenv("FURY_DATA_DIR")) if (*e && has_data_files(e)) return e;
+    if (!resource_dir.empty() && has_data_files(resource_dir + "/data")) return resource_dir + "/data";
     const std::string exe_dir = dir_of(macos_exe_path());
     const std::string cand[] = {
         exe_dir + "/../Resources/data",
@@ -498,6 +510,7 @@ std::string macos_data_dir()
 
 std::string macos_examples_dir()
 {
+    if (!resource_dir.empty() && has_any_points2(resource_dir + "/examples")) return resource_dir + "/examples";
     const std::string exe_dir = dir_of(macos_exe_path());
     const std::string cand[] = {
         exe_dir + "/../Resources/examples",

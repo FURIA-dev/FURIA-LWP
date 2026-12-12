@@ -1056,7 +1056,10 @@ bool MacRenderer::start(const MacSettings& initial, const std::vector<MacSurface
     }
     d_->gpu_ok = true;
     d_->gpu_tier = classify_gpu(d_->g, d_->rec_preset, d_->gpu_summary);
-    d_->g.open_binary_cache(macos_app_support_dir() + "/metal_pipelines_v2.metallib");
+    // ScreenSaver.framework may create concurrent views, beside a running wallpaper.
+    // Keep those instances from writing the wallpaper's shared on-disk archive.
+    if (!macos_is_screensaver_host())
+        d_->g.open_binary_cache(macos_app_support_dir() + "/metal_pipelines_v2.metallib");
     log_msg("metal: %s (unified=%d, apple_silicon=%d, low_power=%d)",
             d_->g.device_name.c_str(), (int)d_->g.has_unified_memory,
             (int)d_->g.is_apple_silicon, (int)d_->g.is_low_power);
