@@ -7,10 +7,8 @@ the particle ships, camera shots, morphs, glitches and music reaction of
 Windows 10/11 or Android, a Vulkan-capable GPU. Not the game, not a port of it, not
 an emulator, and no game files are included.
 
-> **Work in progress.** It matches the game, but it is not fully optimised
-> yet: expect roughly 400 MB of RAM and 200 MB of VRAM. As of 1.0.5 more
-> of that work is done: GPU use is clearly lower and it starts faster,
-> with the picture unchanged.
+> **Work in progress.** It is not fully optimised
+> yet, but it's in a good state.
 
 ## Quick start
 
