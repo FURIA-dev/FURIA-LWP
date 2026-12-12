@@ -1,6 +1,6 @@
 # FURIA-LWP
 
-WipEout HD Fury's menu backdrop as an animated Windows desktop background:
+WipEout HD Fury's menu backdrop as an animated Windows desktop / Android background:
 the particle ships, camera shots, morphs, glitches and music reaction of
 `BackgroundAnimFury`, drawn natively with Vulkan to match the game 1:1.
 
