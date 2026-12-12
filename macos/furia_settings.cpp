@@ -457,7 +457,7 @@ std::string macos_settings_path()
 
 static bool has_data_files(const std::string& d)
 {
-    return file_exists(d + "/720.rec") && file_exists(d + "/720.spv") && file_exists(d + "/fury.env");
+    return file_exists(d + "/720.rec") && file_exists(d + "/fury.env");
 }
 
 std::string macos_data_dir()

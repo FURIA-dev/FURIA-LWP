@@ -1,13 +1,12 @@
 # FURIA-LWP for macOS
 
 WipEout HD Fury's menu backdrop (`BackgroundAnimFury`) as a native macOS desktop
-background, drawn by the same shared `src/` core as Windows and Android through
-Vulkan over MoltenVK.
+background, running the shared `src/` simulation core directly on **pure native
+Metal** (no MoltenVK, no Vulkan SDK, no third-party dependencies).
 
 ## Requirements
 
-- **macOS 10.14 Mojave or newer on Intel (`x86_64`), or macOS 11.0 Big Sur or newer on Apple Silicon (`arm64`)**, with Metal and a Vulkan 1.3-capable MoltenVK (`libMoltenVK.dylib`).
-  - Note: the effective runtime OS floor matches whichever `libMoltenVK.dylib` you bundle (Homebrew's current Apple Silicon bottle targets macOS 12+; for older Intel macOS such as Mojave/Catalina/Big Sur, pair with an `x86_64` MoltenVK build targeting that OS).
+- **macOS 10.14 Mojave or newer on Intel (`x86_64`), or macOS 11.0 Big Sur or newer on Apple Silicon (`arm64`)**, with Metal. Links only Apple system frameworks (`Metal`, `QuartzCore`, `Cocoa`, `CoreGraphics`, `ImageIO`, `IOKit`, `CoreAudio`, `Foundation`).
 - **Mac audio** (`[music] source=pc`) uses Core Audio Process Tap and requires
   macOS 14.2 or newer (no Screen Recording permission needed; macOS asks for
   System Audio Recording permission the first time Mac audio is selected). On
@@ -18,23 +17,50 @@ Vulkan over MoltenVK.
 
 ## Build
 
-From the repository root:
+From the repository root (only Xcode Command Line Tools are needed — no Homebrew
+packages, no MoltenVK, no `glslc` / `glslang`):
 
 ```bash
-brew install molten-vk   # or point MOLTENVK_LIB / VULKAN_SDK to libMoltenVK.dylib
 bash macos/build-macos.sh
 ```
 
-Output: `build/macos/FURIA-LWP.app` (self-contained bundle with `libMoltenVK.dylib`,
-`data/`, and the three example models from `examples/`). Nothing is written outside
-`build/`.
+Output: `build/macos/FURIA-LWP.app` (self-contained bundle with `data/` and the
+three example models from `examples/`). Nothing is written outside `build/`.
 
-- **Present-pass shaders:** compiled from `android/jni/present.vert` and
-  `present.frag` via `glslangValidator`, `glslang`, or `glslc` on `PATH`; if none
-  is installed, the script builds the vendored `third_party/glslang` automatically
-  with CMake.
-- **Overrides:** `MOLTENVK_LIB=/path/to/libMoltenVK.dylib`, `ARCH=arm64|x86_64`,
-  `MACOSX_DEPLOYMENT_TARGET=11.0` (defaults to `11.0` on `arm64`, `10.14` on `x86_64`).
+- **Architecture overrides:** `ARCH=arm64` (default on Apple Silicon, macOS 11.0+),
+  `ARCH=x86_64` (macOS 10.14 Mojave+), or `ARCH=universal` (fat `arm64` + `x86_64`
+  bundle).
+- **Deployment target override:** `MACOSX_DEPLOYMENT_TARGET=11.0` (defaults to
+  `11.0` on `arm64`, `10.14` on `x86_64`).
+
+## Native Metal Architecture & Performance
+
+`macos/furia_metal_player.{h,mm}` implements the `Player` interface directly on
+Metal while compiling `src/fury_scene.*`, `src/fury_logic.*`, `src/fury_clouds.*`,
+and `src/fury_models.*` unmodified:
+
+- **Runtime RSX HLSL → MSL translation:** translates only the active pipelines'
+  HLSL stored inside `data/*.rec` into scalarized Metal Shading Language with
+  minimal per-pipeline stage-in/stage-out varyings, `powr`-based sRGB helpers,
+  identity sRGB passthrough collapse, and a proven flat white-sprite fast path
+  for particle draws. Compiled pipelines are cached via `MTLBinaryArchive`
+  (macOS 11+) in `~/Library/Application Support/FURIA-LWP/metal_pipelines_v2.metallib`.
+- **Single-pass compute exposure ladder:** proves and collapses the 9–10
+  sequential tiny exposure-reduction render passes and readback blit into one
+  `MTLComputeCommandEncoder` (using on-chip threadgroup memory for the tail
+  steps, writing directly to the shared exposure buffer).
+- **Single `MTLCommandBuffer` per frame:** folds `REC_CLEAR_COLOR` into
+  `MTLLoadActionClear`, coalesces consecutive draws to the same render target
+  (including all 501 glitch strips and band + scanlines), drops draw 1's dead
+  depth attachment, swaps ping-pong targets zero-copy (`SwapSlots`), aliases
+  glitch-chain `COPY_TARGET` levels as zero-copy mip-slice texture views, and
+  lazily allocates / auto-reclaims optional glitch & start-effect targets.
+- **Aspect-capped `CAMetalLayer` drawables:** caps drawable size to the active
+  simulation resolution (`1280×720` or `1920×1080`, preserving display aspect
+  ratio) so macOS's Display Coprocessor scales to 4K/5K displays in hardware
+  instead of allocating multi-hundred-MB 5K IOSurfaces.
+- **Idle memory release:** marks GPU render targets `MTLPurgeableStateEmpty` and
+  releases them after 10 s paused/covered.
 
 ## Run
 
@@ -82,17 +108,15 @@ Open `build/macos/FURIA-LWP.app` (or copy it to `/Applications`).
 - **Pause:** pauses automatically on fullscreen apps, when all wallpaper displays
   are covered by normal windows, or when the screen sleeps/locks (0% GPU work while
   paused).
-- **Caches:** Vulkan pipeline cache (`pipeline_cache.bin`) and premake keys
-  (`pipeline_keys.bin`) live in `~/Library/Application Support/FURIA-LWP/`.
+- **Caches:** compiled Metal pipeline archive (`metal_pipelines_v2.metallib`,
+  macOS 11+) lives in `~/Library/Application Support/FURIA-LWP/`.
 
 ## How it maps to the shared core
 
-- `src/vk.h`, `src/vk.cpp`: `#elif defined(__APPLE__)` loads `libMoltenVK.dylib`
-  (embedded in `Contents/Frameworks/` first, then Homebrew / system /
-  `libvulkan.1.dylib`) and `vkCreateMetalSurfaceEXT`.
-- `src/player.cpp`: `#elif defined(__APPLE__)` enables
-  `VK_KHR_portability_enumeration` / `VK_KHR_portability_subset` when advertised
-  and reports `phys_footprint` in `fury_private_bytes()`.
+- `src/player.h`: a 4-line `#ifdef FURIA_METAL_BACKEND` include guard routes
+  macOS builds to `macos/furia_metal_player.h`.
 - `src/music.cpp`: wraps Windows WASAPI `LoopbackBands` in `#ifdef _WIN32` so
   macOS compiles `FuryAnalyser` and `FuryPcMusic` directly without duplication.
-- Windows and Android builds are unchanged.
+- `src/vk.h`, `src/vk.cpp`, `src/player.cpp`, `src/fury_scene.*`, `src/fury_logic.*`,
+  `src/fury_clouds.*`, `src/fury_models.*` are completely untouched — Windows and
+  Android builds are bit-identical.

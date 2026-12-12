@@ -1,16 +1,12 @@
-// Vulkan entry points, loaded from vulkan-1.dll (Android: libvulkan.so;
-// macOS: libMoltenVK.dylib / libvulkan.1.dylib) at run time (no SDK, no import
-// library). VK_GLOBAL / VK_INSTANCE / VK_DEVICE list what the player uses;
-// vk_load_* fill them in. The surface's entry point is the platform's
-// (VK_SURFACE_CREATE): Win32, Android or Metal.
+// Vulkan entry points, loaded from vulkan-1.dll (Android: libvulkan.so) at
+// run time (no SDK, no import library). VK_GLOBAL / VK_INSTANCE / VK_DEVICE
+// list what the player uses; vk_load_* fill them in. The surface's entry
+// point is the platform's (VK_SURFACE_CREATE): Win32 or Android.
 #pragma once
 #define VK_NO_PROTOTYPES
 #ifdef __ANDROID__
 #define VK_USE_PLATFORM_ANDROID_KHR
 #define VK_SURFACE_CREATE(X) X(vkCreateAndroidSurfaceKHR)
-#elif defined(__APPLE__)
-#define VK_USE_PLATFORM_METAL_EXT
-#define VK_SURFACE_CREATE(X) X(vkCreateMetalSurfaceEXT)
 #else
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VK_SURFACE_CREATE(X) X(vkCreateWin32SurfaceKHR)

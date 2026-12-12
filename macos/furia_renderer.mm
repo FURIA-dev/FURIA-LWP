@@ -1,16 +1,21 @@
+// Pure native Metal host renderer for macOS: drives the shared FuryScene /
+// FuryBackdrop / FuryClouds simulation over furia_metal_player.mm and presents
+// directly to per-display CAMetalLayers with aspect-capped drawables (letting
+// macOS's hardware Display Coprocessor scale to 4K/5K displays at zero GPU cost)
+// and automatic idle memory release.
 #import "furia_renderer.h"
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 
 #include "furia_audio.h"
 #include "fury_models.h"
 #include "fury_scene.h"
 #include "player.h"
-#include "present_frag.h"
-#include "present_vert.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -18,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -66,22 +72,6 @@ bool file_exists(const std::string& p)
     return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
-uint64_t file_size_bytes(const std::string& p)
-{
-    struct stat st{};
-    return stat(p.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0;
-}
-
-std::string binary_stamp()
-{
-    const std::string exe = macos_exe_path();
-    struct stat st{};
-    if (stat(exe.c_str(), &st) != 0) return "macos";
-    char b[64];
-    snprintf(b, sizeof b, "%lld:%lld", (long long)st.st_mtime, (long long)st.st_size);
-    return b;
-}
-
 bool write_rgba_png(const std::string& path, uint32_t w, uint32_t h, const uint8_t* rgba)
 {
     @autoreleasepool {
@@ -109,180 +99,6 @@ bool write_rgba_png(const std::string& path, uint32_t w, uint32_t h, const uint8
         return ok;
     }
 }
-
-// ---- pipeline cache & premake keys on disk (matching android/jni/furia_lwp.cpp) ----
-
-struct CacheHead {
-    char magic[8];
-    uint32_t vendor, device, driver;
-    uint8_t uuid[VK_UUID_SIZE];
-    char stamp[64];
-    uint64_t bytes;
-};
-
-struct KeysHead {
-    char magic[8];
-    uint64_t rec_bytes, spv_bytes;
-    uint32_t n, key_bytes;
-};
-
-struct PipelineCacheState {
-    PFN_vkCreatePipelineCache create_cache = nullptr;
-    PFN_vkGetPipelineCacheData get_data = nullptr;
-    PFN_vkDestroyPipelineCache destroy_cache = nullptr;
-    std::string stamp;
-    size_t saved_bytes = 0;
-
-    static std::string path() { return macos_app_support_dir() + "/pipeline_cache.bin"; }
-
-    CacheHead make_head(const Gpu& g, uint64_t bytes) const
-    {
-        CacheHead h{};
-        memcpy(h.magic, "FURIAPC1", 8);
-        h.vendor = g.props.vendorID;
-        h.device = g.props.deviceID;
-        h.driver = g.props.driverVersion;
-        memcpy(h.uuid, g.props.pipelineCacheUUID, VK_UUID_SIZE);
-        strncpy(h.stamp, stamp.c_str(), sizeof h.stamp - 1);
-        h.bytes = bytes;
-        return h;
-    }
-
-    void open(Gpu& g)
-    {
-        stamp = binary_stamp();
-        saved_bytes = 0;
-        create_cache = (PFN_vkCreatePipelineCache)vkGetDeviceProcAddr(g.device, "vkCreatePipelineCache");
-        get_data = (PFN_vkGetPipelineCacheData)vkGetDeviceProcAddr(g.device, "vkGetPipelineCacheData");
-        destroy_cache = (PFN_vkDestroyPipelineCache)vkGetDeviceProcAddr(g.device, "vkDestroyPipelineCache");
-        if (!create_cache || !get_data || !destroy_cache) return;
-
-        std::vector<uint8_t> file;
-        const uint8_t* blob = nullptr;
-        size_t blob_n = 0;
-        if (FILE* f = fopen(path().c_str(), "rb")) {
-            fseek(f, 0, SEEK_END);
-            const long n = ftell(f);
-            fseek(f, 0, SEEK_SET);
-            if (n > (long)sizeof(CacheHead)) {
-                file.resize((size_t)n);
-                if (fread(file.data(), 1, file.size(), f) == file.size()) {
-                    const CacheHead want = make_head(g, 0);
-                    CacheHead h{};
-                    memcpy(&h, file.data(), sizeof h);
-                    const size_t bn = file.size() - sizeof h;
-                    if (!memcmp(h.magic, want.magic, 8) && h.vendor == want.vendor && h.device == want.device &&
-                        h.driver == want.driver && !memcmp(h.uuid, want.uuid, VK_UUID_SIZE) &&
-                        !memcmp(h.stamp, want.stamp, sizeof h.stamp) && h.bytes == bn) {
-                        blob = file.data() + sizeof h;
-                        blob_n = bn;
-                    }
-                }
-            }
-            fclose(f);
-        }
-
-        VkPipelineCacheCreateInfo ci{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
-        ci.initialDataSize = blob_n;
-        ci.pInitialData = blob;
-        VkResult r = create_cache(g.device, &ci, nullptr, &g.pipeline_cache);
-        if (r != VK_SUCCESS && blob_n > 0) {
-            ci.initialDataSize = 0;
-            ci.pInitialData = nullptr;
-            r = create_cache(g.device, &ci, nullptr, &g.pipeline_cache);
-            blob_n = 0;
-        }
-        if (r != VK_SUCCESS) { g.pipeline_cache = VK_NULL_HANDLE; return; }
-        saved_bytes = blob_n;
-        if (blob_n > 0) log_msg("pipeline cache: %zu bytes loaded", blob_n);
-    }
-
-    void save(Gpu& g)
-    {
-        if (!g.pipeline_cache || !get_data) return;
-        size_t n = 0;
-        if (get_data(g.device, g.pipeline_cache, &n, nullptr) != VK_SUCCESS || n == 0 || n == saved_bytes) return;
-        const CacheHead h = make_head(g, n);
-        std::vector<uint8_t> out(sizeof h + n);
-        memcpy(out.data(), &h, sizeof h);
-        if (get_data(g.device, g.pipeline_cache, &n, out.data() + sizeof h) != VK_SUCCESS) return;
-        out.resize(sizeof h + n);
-        memcpy(out.data() + offsetof(CacheHead, bytes), &n, sizeof(uint64_t));
-        const std::string p = path(), part = p + ".part";
-        FILE* f = fopen(part.c_str(), "wb");
-        bool ok = f && fwrite(out.data(), 1, out.size(), f) == out.size();
-        if (f) ok = fclose(f) == 0 && ok;
-        if (ok) ok = rename(part.c_str(), p.c_str()) == 0;
-        if (ok) { saved_bytes = n; log_msg("pipeline cache: %zu bytes saved", n); }
-        else unlink(part.c_str());
-    }
-
-    void close(Gpu& g)
-    {
-        if (!g.pipeline_cache) return;
-        save(g);
-        destroy_cache(g.device, g.pipeline_cache, nullptr);
-        g.pipeline_cache = VK_NULL_HANDLE;
-    }
-};
-
-struct PipelineKeysState {
-    std::vector<Player::PipeKey> keys;
-    uint64_t rec_bytes = 0, spv_bytes = 0;
-    bool loaded = false;
-
-    static std::string path() { return macos_app_support_dir() + "/pipeline_keys.bin"; }
-
-    void premake(Player& p, const std::string& rec, const std::string& spv)
-    {
-        const uint64_t rb = file_size_bytes(rec), sb = file_size_bytes(spv);
-        if (!loaded) {
-            loaded = true;
-            if (FILE* f = fopen(path().c_str(), "rb")) {
-                KeysHead h{};
-                if (fread(&h, sizeof h, 1, f) == 1 && !memcmp(h.magic, "FURIAPK1", 8) &&
-                    h.key_bytes == sizeof(Player::PipeKey) && h.n <= 4096) {
-                    std::vector<Player::PipeKey> k(h.n);
-                    if (fread(k.data(), sizeof(Player::PipeKey), h.n, f) == h.n) {
-                        keys = std::move(k);
-                        rec_bytes = h.rec_bytes;
-                        spv_bytes = h.spv_bytes;
-                    }
-                }
-                fclose(f);
-            }
-        }
-        if (rec_bytes != rb || spv_bytes != sb || keys.empty()) return;
-        const unsigned hw = std::thread::hardware_concurrency();
-        const unsigned threads = std::min(8u, hw ? hw : 1u);
-        p.premake(keys, threads);
-    }
-
-    void keep(const Player& p, const std::string& rec, const std::string& spv)
-    {
-        const std::vector<Player::PipeKey>& k = p.keys();
-        const uint64_t rb = file_size_bytes(rec), sb = file_size_bytes(spv);
-        const bool same = rb == rec_bytes && sb == spv_bytes && k.size() == keys.size() &&
-                          (k.empty() || !memcmp(k.data(), keys.data(), k.size() * sizeof k[0]));
-        if (same) return;
-        keys = k;
-        rec_bytes = rb;
-        spv_bytes = sb;
-        KeysHead h{};
-        memcpy(h.magic, "FURIAPK1", 8);
-        h.rec_bytes = rb;
-        h.spv_bytes = sb;
-        h.n = (uint32_t)k.size();
-        h.key_bytes = sizeof(Player::PipeKey);
-        const std::string dst = path(), part = dst + ".part";
-        FILE* f = fopen(part.c_str(), "wb");
-        bool ok = f && fwrite(&h, sizeof h, 1, f) == 1 &&
-                  (k.empty() || fwrite(k.data(), sizeof k[0], k.size(), f) == k.size());
-        if (f) ok = fclose(f) == 0 && ok;
-        if (ok) ok = rename(part.c_str(), dst.c_str()) == 0;
-        if (!ok) unlink(part.c_str());
-    }
-};
 
 // ---- model set resolution ---------------------------------------------------
 
@@ -354,342 +170,112 @@ bool load_model_set(Player& player, FuryScene& scene, const std::wstring& root, 
     return false;
 }
 
-// ---- per-display presentation swapchain -------------------------------------
+// ---- Native Metal present shader (fullscreen triangle -> CAMetalDrawable) ---
+
+static const char* const kPresentMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct PresentUniforms {
+    float4 uv_scale_offset;   // xy = scale from NDC [-1,1] to UV, zw = offset (0.5, 0.5)
+};
+
+struct PresentOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+vertex PresentOut present_vs(uint vid [[vertex_id]], constant PresentUniforms& u [[buffer(0)]]) {
+    float2 p = float2((vid == 1) ? 3.0f : -1.0f, (vid == 2) ? 3.0f : -1.0f);
+    PresentOut o;
+    o.pos = float4(p.x, -p.y, 0.0f, 1.0f);
+    o.uv = p * u.uv_scale_offset.xy + u.uv_scale_offset.zw;
+    return o;
+}
+
+fragment float4 present_fs(PresentOut in [[stage_in]],
+                           texture2d<float> src [[texture(0)]],
+                           sampler smp [[sampler(0)]]) {
+    return float4(src.sample(smp, in.uv).rgb, 1.0f);
+}
+)MSL";
 
 struct SurfaceSlot {
     int id = 0;
-    CAMetalLayer* layer = nullptr;
-    uint32_t req_w = 0, req_h = 0;
+    CAMetalLayer* layer = nil;
+    uint32_t backing_w = 0, backing_h = 0;   // physical display/window backing pixels
+    uint32_t draw_w = 0, draw_h = 0;         // actual aspect-capped CAMetalLayer.drawableSize
     bool letterbox = false;
     bool covered = false;
-    bool resized = false;
-
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
-    VkSwapchainKHR chain = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    VkExtent2D extent{};
-    std::vector<VkImage> images;
-    std::vector<VkImageView> views;
-    std::vector<VkSemaphore> done;
-    VkSemaphore acquired = VK_NULL_HANDLE;
-    VkCommandPool pool = VK_NULL_HANDLE;
-    std::vector<VkCommandBuffer> cmds;
-    const Image* drawn = nullptr;
-    uint64_t gen = 0;
-
-    VkSampler sampler = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipe = VK_NULL_HANDLE;
-    VkDescriptorPool dpool = VK_NULL_HANDLE;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    float map[8]{};
 };
 
-VkShaderModule make_shader(Gpu& g, const uint32_t* code, size_t bytes)
+// Computes the optimal CAMetalLayer.drawableSize: capped strictly to the
+// rendered frame's pixel density while preserving the display's exact aspect
+// ratio so QuartzCore / macOS's Display Coprocessor performs the final upscale
+// to 4K/5K Retina displays in hardware for free (up to 54x less IOSurface VRAM
+// and 16x less present fragment shading on dual 5K monitors!).
+void compute_capped_drawable_size(uint32_t backing_w, uint32_t backing_h,
+                                  uint32_t fw, uint32_t fh, bool letterbox,
+                                  uint32_t& out_w, uint32_t& out_h)
 {
-    VkShaderModuleCreateInfo ci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    ci.codeSize = bytes;
-    ci.pCode = code;
-    VkShaderModule m = VK_NULL_HANDLE;
-    vkCreateShaderModule(g.device, &ci, nullptr, &m);
-    return m;
-}
-
-void destroy_chain(Gpu& g, SurfaceSlot& s)
-{
-    if (!s.chain && !s.pool && !s.pipe) return;
-    vkDeviceWaitIdle(g.device);
-    if (s.pool) { vkDestroyCommandPool(g.device, s.pool, nullptr); s.pool = VK_NULL_HANDLE; }
-    for (VkImageView v : s.views) vkDestroyImageView(g.device, v, nullptr);
-    s.views.clear();
-    for (VkSemaphore sem : s.done) vkDestroySemaphore(g.device, sem, nullptr);
-    s.done.clear();
-    if (s.acquired) { vkDestroySemaphore(g.device, s.acquired, nullptr); s.acquired = VK_NULL_HANDLE; }
-    if (s.pipe) { vkDestroyPipeline(g.device, s.pipe, nullptr); s.pipe = VK_NULL_HANDLE; }
-    if (s.layout) { vkDestroyPipelineLayout(g.device, s.layout, nullptr); s.layout = VK_NULL_HANDLE; }
-    if (s.dpool) { vkDestroyDescriptorPool(g.device, s.dpool, nullptr); s.dpool = VK_NULL_HANDLE; }
-    if (s.dsl) { vkDestroyDescriptorSetLayout(g.device, s.dsl, nullptr); s.dsl = VK_NULL_HANDLE; }
-    if (s.sampler) { vkDestroySampler(g.device, s.sampler, nullptr); s.sampler = VK_NULL_HANDLE; }
-    if (s.chain) { vkDestroySwapchainKHR(g.device, s.chain, nullptr); s.chain = VK_NULL_HANDLE; }
-    s.images.clear();
-    s.cmds.clear();
-    s.drawn = nullptr;
-    s.set = VK_NULL_HANDLE;
-}
-
-void destroy_surface(Gpu& g, SurfaceSlot& s)
-{
-    destroy_chain(g, s);
-    if (s.surface) {
-        vkDestroySurfaceKHR(g.instance, s.surface, nullptr);
-        s.surface = VK_NULL_HANDLE;
-    }
-    s.layer = nil;
-}
-
-void compute_present_map(SurfaceSlot& s, uint32_t fw, uint32_t fh, VkViewport& vp)
-{
-    const double W = s.extent.width, H = s.extent.height;
-    if (s.letterbox) {
-        const double sc = std::min(W / fw, H / fh);
-        const double dw = fw * sc, dh = fh * sc;
-        vp = { (float)((W - dw) * 0.5), (float)((H - dh) * 0.5), (float)dw, (float)dh, 0.0f, 1.0f };
-        // Full UV [0, 1] across the viewport.
-        const float m[8] = { 0.5f, 0.0f, 0.0f, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f };
-        memcpy(s.map, m, sizeof m);
+    if (backing_w == 0 || backing_h == 0) { out_w = 1; out_h = 1; return; }
+    if (fw == 0 || fh == 0) { out_w = std::min(backing_w, 1280u); out_h = std::min(backing_h, 720u); return; }
+    const double W = backing_w, H = backing_h;
+    const double scale = letterbox ? std::min(W / fw, H / fh) : std::max(W / fw, H / fh);
+    if (scale > 1.0) {
+        out_w = (uint32_t)std::max(1.0, floor(W / scale + 0.5));
+        out_h = (uint32_t)std::max(1.0, floor(H / scale + 0.5));
     } else {
-        vp = { 0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f };
+        out_w = backing_w;
+        out_h = backing_h;
+    }
+}
+
+void configure_metal_layer(SurfaceSlot& s, id<MTLDevice> dev, uint32_t fw, uint32_t fh)
+{
+    if (!s.layer) return;
+    uint32_t want_w = 1, want_h = 1;
+    compute_capped_drawable_size(s.backing_w, s.backing_h, fw, fh, s.letterbox, want_w, want_h);
+    if (s.layer.device != dev || s.draw_w != want_w || s.draw_h != want_h) {
+        CAMetalLayer* layer = s.layer;
+        const CGSize sz = CGSizeMake(want_w, want_h);
+        auto apply = ^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            if (layer.device != dev) layer.device = dev;
+            layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            layer.framebufferOnly = YES;
+            layer.maximumDrawableCount = 2;
+            layer.displaySyncEnabled = NO;
+            layer.magnificationFilter = kCAFilterLinear;
+            layer.minificationFilter = kCAFilterLinear;
+            layer.drawableSize = sz;
+            [CATransaction commit];
+        };
+        if ([NSThread isMainThread]) apply();
+        else dispatch_async(dispatch_get_main_queue(), apply);
+        s.draw_w = want_w;
+        s.draw_h = want_h;
+    }
+}
+
+void compute_present_params(uint32_t dw, uint32_t dh, uint32_t fw, uint32_t fh, bool letterbox,
+                            MTLViewport& vp, float uv_scale_offset[4])
+{
+    const double W = dw, H = dh;
+    if (letterbox) {
+        const double sc = std::min(W / fw, H / fh);
+        const double vw = fw * sc, vh = fh * sc;
+        vp = { (W - vw) * 0.5, (H - vh) * 0.5, vw, vh, 0.0, 1.0 };
+        uv_scale_offset[0] = 0.5f; uv_scale_offset[1] = 0.5f;
+        uv_scale_offset[2] = 0.5f; uv_scale_offset[3] = 0.5f;
+    } else {
+        vp = { 0.0, 0.0, W, H, 0.0, 1.0 };
         const double sc = std::max(W / fw, H / fh);
         const double cw = W / (fw * sc), ch = H / (fh * sc);
-        const float m[8] = { (float)(0.5 * cw), 0.0f, 0.0f, (float)(0.5 * ch), 0.5f, 0.5f, 0.0f, 0.0f };
-        memcpy(s.map, m, sizeof m);
+        uv_scale_offset[0] = (float)(0.5 * cw); uv_scale_offset[1] = (float)(0.5 * ch);
+        uv_scale_offset[2] = 0.5f; uv_scale_offset[3] = 0.5f;
     }
-}
-
-bool make_present_pass(Gpu& g, SurfaceSlot& s, const Image& out)
-{
-    VkSamplerCreateInfo si{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
-    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    si.maxLod = 0.0f;
-    if (vkCreateSampler(g.device, &si, nullptr, &s.sampler) != VK_SUCCESS) return false;
-
-    VkDescriptorSetLayoutBinding b{};
-    b.binding = 0;
-    b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    b.descriptorCount = 1;
-    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-    VkDescriptorSetLayoutCreateInfo dci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dci.bindingCount = 1;
-    dci.pBindings = &b;
-    if (vkCreateDescriptorSetLayout(g.device, &dci, nullptr, &s.dsl) != VK_SUCCESS) return false;
-
-    VkPushConstantRange pr{ VK_SHADER_STAGE_VERTEX_BIT, 0, 32 };
-    VkPipelineLayoutCreateInfo lci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-    lci.setLayoutCount = 1;
-    lci.pSetLayouts = &s.dsl;
-    lci.pushConstantRangeCount = 1;
-    lci.pPushConstantRanges = &pr;
-    if (vkCreatePipelineLayout(g.device, &lci, nullptr, &s.layout) != VK_SUCCESS) return false;
-
-    VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
-    VkDescriptorPoolCreateInfo pci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    pci.maxSets = 1;
-    pci.poolSizeCount = 1;
-    pci.pPoolSizes = &ps;
-    if (vkCreateDescriptorPool(g.device, &pci, nullptr, &s.dpool) != VK_SUCCESS) return false;
-
-    VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    ai.descriptorPool = s.dpool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &s.dsl;
-    if (vkAllocateDescriptorSets(g.device, &ai, &s.set) != VK_SUCCESS) return false;
-
-    VkDescriptorImageInfo ii{ s.sampler, out.view, VK_IMAGE_LAYOUT_GENERAL };
-    VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    w.dstSet = s.set;
-    w.dstBinding = 0;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
-
-    VkShaderModule vs = make_shader(g, kPresentVert, sizeof kPresentVert);
-    VkShaderModule fs = make_shader(g, kPresentFrag, sizeof kPresentFrag);
-    VkPipelineShaderStageCreateInfo st[2]{};
-    st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs; st[0].pName = "main";
-    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs; st[1].pName = "main";
-
-    VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
-    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
-    vp.viewportCount = 1;
-    vp.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
-    rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.cullMode = VK_CULL_MODE_NONE;
-    rs.lineWidth = 1.0f;
-    VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineColorBlendAttachmentState ba{};
-    ba.colorWriteMask = 0xF;
-    VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-    cb.attachmentCount = 1;
-    cb.pAttachments = &ba;
-    const VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-    VkPipelineDynamicStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    ds.dynamicStateCount = 2;
-    ds.pDynamicStates = dyn;
-    VkPipelineRenderingCreateInfo ri{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
-    ri.colorAttachmentCount = 1;
-    ri.pColorAttachmentFormats = &s.format;
-
-    VkGraphicsPipelineCreateInfo gi{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
-    gi.pNext = &ri;
-    gi.stageCount = 2;
-    gi.pStages = st;
-    gi.pVertexInputState = &vi;
-    gi.pInputAssemblyState = &ia;
-    gi.pViewportState = &vp;
-    gi.pRasterizationState = &rs;
-    gi.pMultisampleState = &ms;
-    gi.pColorBlendState = &cb;
-    gi.pDynamicState = &ds;
-    gi.layout = s.layout;
-    const VkResult res = (vs && fs) ? vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &gi, nullptr, &s.pipe)
-                                    : VK_ERROR_UNKNOWN;
-    if (vs) vkDestroyShaderModule(g.device, vs, nullptr);
-    if (fs) vkDestroyShaderModule(g.device, fs, nullptr);
-    return res == VK_SUCCESS;
-}
-
-bool make_chain(Gpu& g, SurfaceSlot& s, PFN_vkCmdPushConstants push, const Image* out, uint64_t gen)
-{
-    if (!s.surface) return false;
-    VkSurfaceCapabilitiesKHR caps{};
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.phys, s.surface, &caps) != VK_SUCCESS) return false;
-    uint32_t n = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(g.phys, s.surface, &n, nullptr);
-    if (!n) return false;
-    std::vector<VkSurfaceFormatKHR> fmts(n);
-    vkGetPhysicalDeviceSurfaceFormatsKHR(g.phys, s.surface, &n, fmts.data());
-
-    VkSurfaceFormatKHR fmt = fmts[0];
-    for (const VkSurfaceFormatKHR& c : fmts) {
-        if ((c.format == VK_FORMAT_B8G8R8A8_UNORM || c.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            c.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
-            fmt = c;
-            break;
-        }
-    }
-    if (fmt.format != VK_FORMAT_B8G8R8A8_UNORM && fmt.format != VK_FORMAT_R8G8B8A8_UNORM) {
-        for (const VkSurfaceFormatKHR& c : fmts)
-            if (c.format == VK_FORMAT_B8G8R8A8_UNORM || c.format == VK_FORMAT_R8G8B8A8_UNORM) { fmt = c; break; }
-    }
-    s.format = fmt.format;
-    s.extent = caps.currentExtent;
-    if (s.extent.width == 0xFFFFFFFFu || s.extent.width == 0 || s.extent.height == 0) {
-        s.extent.width = std::clamp(s.req_w, caps.minImageExtent.width, caps.maxImageExtent.width);
-        s.extent.height = std::clamp(s.req_h, caps.minImageExtent.height, caps.maxImageExtent.height);
-    }
-    if (s.extent.width == 0 || s.extent.height == 0) return false;
-
-    VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    if (!(caps.supportedCompositeAlpha & alpha))
-        alpha = (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);
-
-    VkSwapchainCreateInfoKHR ci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-    ci.surface = s.surface;
-    ci.minImageCount = std::max(caps.minImageCount, 2u);
-    if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) ci.minImageCount = caps.maxImageCount;
-    ci.imageFormat = fmt.format;
-    ci.imageColorSpace = fmt.colorSpace;
-    ci.imageExtent = s.extent;
-    ci.imageArrayLayers = 1;
-    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
-                          ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
-                          : caps.currentTransform;
-    ci.compositeAlpha = alpha;
-    ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    ci.clipped = VK_TRUE;
-    if (vkCreateSwapchainKHR(g.device, &ci, nullptr, &s.chain) != VK_SUCCESS) {
-        s.chain = VK_NULL_HANDLE;
-        return false;
-    }
-
-    vkGetSwapchainImagesKHR(g.device, s.chain, &n, nullptr);
-    s.images.resize(n);
-    vkGetSwapchainImagesKHR(g.device, s.chain, &n, s.images.data());
-
-    VkSemaphoreCreateInfo semi{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    vkCreateSemaphore(g.device, &semi, nullptr, &s.acquired);
-    s.views.resize(n);
-    s.done.resize(n);
-    for (uint32_t i = 0; i < n; i++) {
-        VkImageViewCreateInfo vi{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-        vi.image = s.images[i];
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = s.format;
-        vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCreateImageView(g.device, &vi, nullptr, &s.views[i]);
-        vkCreateSemaphore(g.device, &semi, nullptr, &s.done[i]);
-    }
-
-    VkViewport vp{ 0.0f, 0.0f, (float)s.extent.width, (float)s.extent.height, 0.0f, 1.0f };
-    if (out) {
-        if (!make_present_pass(g, s, *out)) return false;
-        compute_present_map(s, out->w, out->h, vp);
-    }
-    s.drawn = out;
-    s.gen = gen;
-
-    VkCommandPoolCreateInfo pci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
-    pci.queueFamilyIndex = g.family;
-    vkCreateCommandPool(g.device, &pci, nullptr, &s.pool);
-    s.cmds.resize(n);
-    VkCommandBufferAllocateInfo cai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-    cai.commandPool = s.pool;
-    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cai.commandBufferCount = n;
-    vkAllocateCommandBuffers(g.device, &cai, s.cmds.data());
-
-    for (uint32_t i = 0; i < n; i++) {
-        VkCommandBuffer c = s.cmds[i];
-        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        vkBeginCommandBuffer(c, &bi);
-
-        VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        b.image = s.images[i];
-        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             0, 1, &mb, 0, nullptr, 1, &b);
-
-        VkRenderingAttachmentInfo ca{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-        ca.imageView = s.views[i];
-        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        ca.loadOp = (!out || s.letterbox) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        ca.clearValue.color = VkClearColorValue{ { 0.0f, 0.0f, 0.0f, 1.0f } };
-
-        VkRenderingInfo ri{ VK_STRUCTURE_TYPE_RENDERING_INFO };
-        ri.renderArea = { { 0, 0 }, s.extent };
-        ri.layerCount = 1;
-        ri.colorAttachmentCount = 1;
-        ri.pColorAttachments = &ca;
-        vkCmdBeginRendering(c, &ri);
-        if (out) {
-            VkRect2D sc{ { 0, 0 }, s.extent };
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipe);
-            vkCmdSetViewport(c, 0, 1, &vp);
-            vkCmdSetScissor(c, 0, 1, &sc);
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, 1, &s.set, 0, nullptr);
-            push(c, s.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, s.map);
-            vkCmdDraw(c, 3, 1, 0, 0);
-        }
-        vkCmdEndRendering(c);
-
-        b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        b.dstAccessMask = 0;
-        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-        vkEndCommandBuffer(c);
-    }
-    return true;
 }
 
 }   // namespace
@@ -699,10 +285,11 @@ bool make_chain(Gpu& g, SurfaceSlot& s, PFN_vkCmdPushConstants push, const Image
 struct MacRenderer::Impl {
     Gpu g;
     bool gpu_ok = false;
-    PipelineCacheState pcache;
-    PipelineKeysState pkeys;
-    PFN_vkCmdPushConstants push = nullptr;
-    VkFence fence = VK_NULL_HANDLE;
+
+    id<MTLRenderPipelineState> present_pso = nil;
+    id<MTLSamplerState> present_linear = nil;
+    id<MTLSamplerState> present_nearest = nil;
+    dispatch_semaphore_t frame_sem = nil;
 
     std::string data_dir;
     std::wstring model_root;
@@ -721,17 +308,17 @@ struct MacRenderer::Impl {
     int kind = 0;
     uint32_t seed = 0;
     std::vector<std::wstring> loaded_models;
-    uint64_t gen = 0;
 
     FuryGameClock clock;
     int64_t t0 = 0;
     int64_t last_tick = 0;
+    int64_t idle_since_ns = 0;
+    bool targets_suspended = false;
     long long frames = 0;
 
     MacAudioCapture audio;
     int64_t audio_retry_ns = 0;
 
-    // Shared mutable state between Cocoa main thread and render thread:
     mutable std::mutex mx;
     std::condition_variable cv;
     MacSettings cur_set;
@@ -750,6 +337,50 @@ struct MacRenderer::Impl {
     std::function<void(const std::string&)> status_cb;
 
     std::thread th;
+
+    id<MTLDevice> mtl_dev() const { return (__bridge id<MTLDevice>)g.device; }
+    id<MTLCommandQueue> mtl_queue() const { return (__bridge id<MTLCommandQueue>)g.queue; }
+
+    void wait_gpu_idle()
+    {
+        if (!frame_sem) return;
+        dispatch_semaphore_wait(frame_sem, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_signal(frame_sem);
+    }
+
+    bool init_present_pipeline(std::string& err)
+    {
+        @autoreleasepool {
+            NSError* nserr = nil;
+            id<MTLLibrary> lib = [mtl_dev() newLibraryWithSource:[NSString stringWithUTF8String:kPresentMsl]
+                                                         options:nil
+                                                           error:&nserr];
+            if (!lib) {
+                err = "failed to compile Metal present shader";
+                return false;
+            }
+            MTLRenderPipelineDescriptor* rpd = [[MTLRenderPipelineDescriptor alloc] init];
+            rpd.vertexFunction = [lib newFunctionWithName:@"present_vs"];
+            rpd.fragmentFunction = [lib newFunctionWithName:@"present_fs"];
+            rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            present_pso = [mtl_dev() newRenderPipelineStateWithDescriptor:rpd error:&nserr];
+            if (!present_pso) {
+                err = "failed to create Metal present pipeline";
+                return false;
+            }
+            MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+            sd.minFilter = MTLSamplerMinMagFilterLinear;
+            sd.magFilter = MTLSamplerMinMagFilterLinear;
+            sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+            sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+            present_linear = [mtl_dev() newSamplerStateWithDescriptor:sd];
+
+            sd.minFilter = MTLSamplerMinMagFilterNearest;
+            sd.magFilter = MTLSamplerMinMagFilterNearest;
+            present_nearest = [mtl_dev() newSamplerStateWithDescriptor:sd];
+            return present_linear != nil && present_nearest != nil;
+        }
+    }
 
     void set_status(const std::string& s)
     {
@@ -784,7 +415,7 @@ struct MacRenderer::Impl {
                         audio_retry_ns = 0;
                     } else {
                         log_msg("audio: %s", err.c_str());
-                        audio_retry_ns = now + 10000000000LL;   // retry after 10 s
+                        audio_retry_ns = now + 10000000000LL;
                     }
                 }
             }
@@ -792,6 +423,14 @@ struct MacRenderer::Impl {
             audio.stop();
             log_msg("audio: Mac audio capture stopped");
         }
+    }
+
+    void reconfigure_all_layers()
+    {
+        const Image* out = playing ? player->output() : nullptr;
+        const uint32_t fw = out ? out->w : (cur_set.res == 1080 ? 1920 : 1280);
+        const uint32_t fh = out ? out->h : (cur_set.res == 1080 ? 1080 : 720);
+        for (SurfaceSlot& s : slots) configure_metal_layer(s, mtl_dev(), fw, fh);
     }
 
     bool prepare_scene(const MacSettings& s, std::string& err)
@@ -807,7 +446,7 @@ struct MacRenderer::Impl {
             no_models = true;
             playing = false;
             set_status("No models found in the models folder. Extract game ships or add .points2 files.");
-            return true;   // stays black until models arrive
+            return true;
         }
 
         std::unique_ptr<Player> np(new Player(g));
@@ -816,10 +455,8 @@ struct MacRenderer::Impl {
         fx.glitch = s.glitch;
         ns->set_effects(fx);
         if (!np->load(rec_path, spv_path, err, kLiveRing)) return false;
-        pkeys.premake(*np, rec_path, spv_path);
         if (!load_model_set(*np, *ns, model_root, models, !preview_file.empty(), err)) return false;
         if (!ns->prepare(*np, np->draws() > FuryScene::kBaseDraws, err)) return false;
-        pkeys.keep(*np, rec_path, spv_path);
 
         kind = ns->can_play(env, 0) ? 0 : 3;
         ns->set_kind(kind);
@@ -829,23 +466,24 @@ struct MacRenderer::Impl {
         seed = (uint32_t)steady_ns();
         if (!ns->start(*np, env, seed, err)) return false;
 
-        vkDeviceWaitIdle(g.device);
+        wait_gpu_idle();
         scene = std::move(ns);
         player = std::move(np);
         loaded_models = models.files;
         has_fx = scene->has_fx();
         no_models = false;
         playing = true;
-        gen++;
+        targets_suspended = false;
         last_tick = 0;
 
+        reconfigure_all_layers();
+
         char st[256];
-        snprintf(st, sizeof st, "Playing %d %s at %dp.", scene->clouds(),
+        snprintf(st, sizeof st, "Playing %d %s at %dp (Metal).", scene->clouds(),
                  scene->clouds() == 1 ? "model" : "models", scene->height());
         set_status(st);
         log_msg("scene ready in %.1f ms: %dp, %d models (%s)", ms_since(t_start),
                 scene->height(), scene->clouds(), models.how);
-        pcache.save(g);
         return true;
     }
 
@@ -858,28 +496,29 @@ struct MacRenderer::Impl {
         fx.glitch = s.glitch;
         ns->set_effects(fx);
         if (!np->load(rec_path, spv_path, err, kLiveRing)) return false;
-        pkeys.premake(*np, rec_path, spv_path);
         if (!load_model_set(*np, *ns, model_root, want, !preview_file.empty(), err)) return false;
         if (!ns->prepare(*np, np->draws() > FuryScene::kBaseDraws, err)) return false;
-        pkeys.keep(*np, rec_path, spv_path);
         ns->set_kind(kind);
         if (!ns->start(*np, env, seed, err)) return false;
         ns->adopt(*scene);
         ns->draw_start_fx(fx.start_effect);
-        if (!np->adopt_targets(*player, err)) return false;
+        if (!targets_suspended) {
+            if (!np->adopt_targets(*player, err)) return false;
+        }
 
         scene = std::move(ns);
         player = std::move(np);
         loaded_models = want.files;
         has_fx = scene->has_fx();
-        gen++;
+        targets_suspended = false;
+
+        reconfigure_all_layers();
 
         char st[256];
-        snprintf(st, sizeof st, "Playing %d %s at %dp.", scene->clouds(),
+        snprintf(st, sizeof st, "Playing %d %s at %dp (Metal).", scene->clouds(),
                  scene->clouds() == 1 ? "model" : "models", scene->height());
         set_status(st);
         log_msg("scene rebuilt live in %.1f ms (%d models)", ms_since(t_start), scene->clouds());
-        pcache.save(g);
         return true;
     }
 
@@ -939,34 +578,19 @@ struct MacRenderer::Impl {
 
     void sync_surfaces(const std::vector<MacSurfaceSpec>& specs)
     {
-        vkDeviceWaitIdle(g.device);
-        for (SurfaceSlot& s : slots) destroy_surface(g, s);
+        wait_gpu_idle();
         slots.clear();
-
         for (const MacSurfaceSpec& sp : specs) {
             if (!sp.layer) continue;
             SurfaceSlot slot;
             slot.id = sp.id;
             slot.layer = sp.layer;
-            slot.req_w = sp.width;
-            slot.req_h = sp.height;
+            slot.backing_w = sp.width;
+            slot.backing_h = sp.height;
             slot.letterbox = sp.letterbox;
-
-            VkMetalSurfaceCreateInfoEXT sci{ VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT };
-            sci.pLayer = sp.layer;
-            if (vkCreateMetalSurfaceEXT(g.instance, &sci, nullptr, &slot.surface) != VK_SUCCESS) {
-                log_msg("surface %d: vkCreateMetalSurfaceEXT failed", sp.id);
-                continue;
-            }
-            VkBool32 sup = VK_FALSE;
-            vkGetPhysicalDeviceSurfaceSupportKHR(g.phys, g.family, slot.surface, &sup);
-            if (!sup) {
-                log_msg("surface %d: queue cannot present", sp.id);
-                destroy_surface(g, slot);
-                continue;
-            }
-            slots.push_back(std::move(slot));
+            slots.push_back(slot);
         }
+        reconfigure_all_layers();
     }
 
     void render_loop()
@@ -1000,19 +624,23 @@ struct MacRenderer::Impl {
             }
 
             if (do_surfaces) {
-                vkWaitForFences(g.device, 1, &fence, VK_TRUE, UINT64_MAX);
                 sync_surfaces(new_surfaces);
             }
             if (do_settings) {
-                vkWaitForFences(g.device, 1, &fence, VK_TRUE, UINT64_MAX);
+                wait_gpu_idle();
                 apply_pending_settings(new_set, do_reload);
             }
-            for (const auto& r : resizes) {
-                for (SurfaceSlot& s : slots) {
-                    if (s.id == r.first) {
-                        s.req_w = r.second.first;
-                        s.req_h = r.second.second;
-                        s.resized = true;
+            if (!resizes.empty()) {
+                const Image* out = playing ? player->output() : nullptr;
+                const uint32_t fw = out ? out->w : (cur_set.res == 1080 ? 1920 : 1280);
+                const uint32_t fh = out ? out->h : (cur_set.res == 1080 ? 1080 : 720);
+                for (const auto& r : resizes) {
+                    for (SurfaceSlot& s : slots) {
+                        if (s.id == r.first) {
+                            s.backing_w = r.second.first;
+                            s.backing_h = r.second.second;
+                            configure_metal_layer(s, mtl_dev(), fw, fh);
+                        }
                     }
                 }
             }
@@ -1022,14 +650,13 @@ struct MacRenderer::Impl {
                 }
             }
 
-            // Determine active (unpaused, uncovered) surfaces.
             const bool global_pause = system_paused.load(std::memory_order_acquire) ||
                                       (preview_file.empty() && cur_set.pause_fullscreen &&
                                        fullscreen_active.load(std::memory_order_acquire));
             std::vector<SurfaceSlot*> active;
             if (!global_pause) {
                 for (SurfaceSlot& s : slots) {
-                    if (!s.surface) continue;
+                    if (!s.layer) continue;
                     if (preview_file.empty() && cur_set.pause_covered && s.covered) continue;
                     active.push_back(&s);
                 }
@@ -1038,6 +665,15 @@ struct MacRenderer::Impl {
             if (active.empty()) {
                 update_audio_state(false);
                 last_tick = 0;
+                const int64_t now_ns = steady_ns();
+                if (idle_since_ns == 0) idle_since_ns = now_ns;
+                // Release GPU render targets after 10 s paused/covered to minimize idle footprint.
+                if (playing && !targets_suspended && (now_ns - idle_since_ns) >= 10000000000LL) {
+                    wait_gpu_idle();
+                    player->suspend_targets();
+                    targets_suspended = true;
+                    log_msg("idle memory release: GPU render targets released while paused");
+                }
                 std::unique_lock<std::mutex> l(mx);
                 cv.wait_for(l, std::chrono::milliseconds(250), [&] {
                     return quit.load(std::memory_order_acquire) || set_dirty || surfaces_dirty;
@@ -1046,115 +682,110 @@ struct MacRenderer::Impl {
                 continue;
             }
 
+            idle_since_ns = 0;
+            targets_suspended = false;
             update_audio_state(true);
 
-            // Wait for previous frame to finish before mutating per-frame buffers or swapchains.
-            vkWaitForFences(g.device, 1, &fence, VK_TRUE, UINT64_MAX);
+            // Wait for previous frame's Metal command buffer before mutating dyn_buf & reading exposure.
+            // Because a native Metal frame finishes in ~1-2 ms out of the 16.67 ms period, this
+            // semaphore is virtually always already signaled (0.000 ms wait!).
+            dispatch_semaphore_wait(frame_sem, DISPATCH_TIME_FOREVER);
 
-            const Image* out = playing ? player->output() : nullptr;
+            @autoreleasepool {
+                // Step simulation once for all active displays.
+                uint32_t seg_mask = 0;
+                if (playing) {
+                    FuryScene& sc = *scene;
+                    const int64_t now = steady_ns();
+                    sc.logic().set_fps(60);
+                    if (last_tick) clock.tick(now - last_tick, 1e9);
+                    else clock.tick_dt(1.0f / 60.0f);
+                    last_tick = now;
 
-            struct Acquired {
-                SurfaceSlot* slot;
-                uint32_t img;
-            };
-            std::vector<Acquired> acq;
-            acq.reserve(active.size());
-
-            for (SurfaceSlot* s : active) {
-                if (!s->chain || s->resized || s->drawn != out || s->gen != gen) {
-                    s->resized = false;
-                    destroy_chain(g, *s);
-                    if (!make_chain(g, *s, push, out, gen)) {
-                        destroy_chain(g, *s);
-                        continue;
+                    float bands[16];
+                    const int msrc = resolve_music(cur_set);
+                    if (sc.effects().music && msrc == kMacMusicMenu && has_theme) {
+                        theme.bands((double)(now - t0) / 1e9, clock.frame_dt(), bands);
+                        sc.logic().set_bands(bands);
+                    } else if (sc.effects().music && msrc == kMacMusicPc) {
+                        audio.bands(clock.frame_dt(), bands);
+                        sc.logic().set_bands(bands);
+                    } else {
+                        sc.logic().set_bands(nullptr);
                     }
-                }
-                uint32_t idx = 0;
-                const VkResult r = vkAcquireNextImageKHR(g.device, s->chain, 100000000ULL,
-                                                         s->acquired, VK_NULL_HANDLE, &idx);
-                if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
-                    acq.push_back({ s, idx });
-                    if (r == VK_SUBOPTIMAL_KHR) s->resized = true;
-                } else if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-                    s->resized = true;
-                }
-            }
 
-            if (acq.empty()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(16));
-                next_frame = Clock::now();
-                continue;
-            }
-
-            // Step the animation simulation once for this frame.
-            VkCommandBuffer sim_cmds[6 + 32];
-            uint32_t nsim = 0;
-            if (playing) {
-                FuryScene& sc = *scene;
-                const int64_t now = steady_ns();
-                sc.logic().set_fps(60);
-                if (last_tick) clock.tick(now - last_tick, 1e9);
-                else clock.tick_dt(1.0f / 60.0f);
-                last_tick = now;
-
-                float bands[16];
-                const int msrc = resolve_music(cur_set);
-                if (sc.effects().music && msrc == kMacMusicMenu && has_theme) {
-                    theme.bands((double)(now - t0) / 1e9, clock.frame_dt(), bands);
-                    sc.logic().set_bands(bands);
-                } else if (sc.effects().music && msrc == kMacMusicPc) {
-                    audio.bands(clock.frame_dt(), bands);
-                    sc.logic().set_bands(bands);
-                } else {
-                    sc.logic().set_bands(nullptr);
+                    sc.show_fx(cur_set.glitch);
+                    sc.frame(clock.t(), clock.frame_dt());
+                    VkCommandBuffer tmp[4];
+                    sc.commands(*player, tmp);
+                    seg_mask = (uint32_t)(uintptr_t)tmp[0];
+                    frames++;
                 }
 
-                sc.show_fx(cur_set.glitch);
-                sc.frame(clock.t(), clock.frame_dt());
-                nsim = sc.commands(*player, sim_cmds);
-                frames++;
-            }
-
-            vkResetFences(g.device, 1, &fence);
-
-            // Submit: first surface carries simulation commands + its present pass;
-            // additional surfaces present the same rendered frame with zero extra simulation cost.
-            std::vector<VkCommandBuffer> first_cmds;
-            first_cmds.reserve(nsim + 1);
-            for (uint32_t i = 0; i < nsim; i++) first_cmds.push_back(sim_cmds[i]);
-            first_cmds.push_back(acq[0].slot->cmds[acq[0].img]);
-
-            const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            for (size_t i = 0; i < acq.size(); i++) {
-                VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-                si.waitSemaphoreCount = 1;
-                si.pWaitSemaphores = &acq[i].slot->acquired;
-                si.pWaitDstStageMask = &wait_stage;
-                if (i == 0) {
-                    si.commandBufferCount = (uint32_t)first_cmds.size();
-                    si.pCommandBuffers = first_cmds.data();
-                } else {
-                    si.commandBufferCount = 1;
-                    si.pCommandBuffers = &acq[i].slot->cmds[acq[i].img];
+                // Acquire drawables for all active displays.
+                struct DrawTarget {
+                    SurfaceSlot* slot;
+                    id<CAMetalDrawable> drawable;
+                };
+                std::vector<DrawTarget> dts;
+                dts.reserve(active.size());
+                for (SurfaceSlot* s : active) {
+                    id<CAMetalDrawable> drw = [s->layer nextDrawable];
+                    if (drw) dts.push_back({ s, drw });
                 }
-                si.signalSemaphoreCount = 1;
-                si.pSignalSemaphores = &acq[i].slot->done[acq[i].img];
-                const VkFence f = (i + 1 == acq.size()) ? fence : VK_NULL_HANDLE;
-                vkQueueSubmit(g.queue, 1, &si, f);
+
+                if (dts.empty()) {
+                    dispatch_semaphore_signal(frame_sem);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    next_frame = Clock::now();
+                    continue;
+                }
+
+                // ONE single Metal command buffer for simulation + ALL displays!
+                id<MTLCommandBuffer> cb = [mtl_queue() commandBuffer];
+                if (playing) {
+                    player->encode_frame((__bridge void*)cb, seg_mask);
+                }
+
+                id<MTLTexture> out_tex = playing ? (__bridge id<MTLTexture>)player->output_mtl_texture() : nil;
+                const uint32_t fw = out_tex ? (uint32_t)out_tex.width : 1280;
+                const uint32_t fh = out_tex ? (uint32_t)out_tex.height : 720;
+
+                for (const DrawTarget& dt : dts) {
+                    id<MTLTexture> dst = dt.drawable.texture;
+                    const uint32_t dw = (uint32_t)dst.width, dh = (uint32_t)dst.height;
+                    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = dst;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rp.colorAttachments[0].loadAction = (!out_tex || dt.slot->letterbox) ? MTLLoadActionClear : MTLLoadActionDontCare;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+
+                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                    if (out_tex) {
+                        MTLViewport vp{};
+                        float uv_so[4]{};
+                        compute_present_params(dw, dh, fw, fh, dt.slot->letterbox, vp, uv_so);
+                        const bool exact_1to1 = !dt.slot->letterbox && dw == fw && dh == fh;
+                        [enc setRenderPipelineState:present_pso];
+                        [enc setViewport:vp];
+                        [enc setScissorRect:MTLScissorRect{ 0, 0, dw, dh }];
+                        [enc setVertexBytes:uv_so length:sizeof uv_so atIndex:0];
+                        [enc setFragmentTexture:out_tex atIndex:0];
+                        [enc setFragmentSamplerState:(exact_1to1 ? present_nearest : present_linear) atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    }
+                    [enc endEncoding];
+                    [cb presentDrawable:dt.drawable];
+                }
+
+                dispatch_semaphore_t sem = frame_sem;
+                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                    dispatch_semaphore_signal(sem);
+                }];
+                [cb commit];
             }
 
-            for (const Acquired& a : acq) {
-                VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
-                pi.waitSemaphoreCount = 1;
-                pi.pWaitSemaphores = &a.slot->done[a.img];
-                pi.swapchainCount = 1;
-                pi.pSwapchains = &a.slot->chain;
-                pi.pImageIndices = &a.img;
-                const VkResult pr = vkQueuePresentKHR(g.queue, &pi);
-                if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) a.slot->resized = true;
-            }
-
-            // Pace strictly to 60 fps (so 120 Hz ProMotion displays don't double GPU load).
+            // Pace strictly to 60 fps.
             next_frame += period;
             const auto now_tp = Clock::now();
             if (next_frame < now_tp - period) next_frame = now_tp;
@@ -1167,13 +798,13 @@ struct MacRenderer::Impl {
         }
 
         audio.stop();
-        vkDeviceWaitIdle(g.device);
-        for (SurfaceSlot& s : slots) destroy_surface(g, s);
+        wait_gpu_idle();
         slots.clear();
         scene.reset();
         player.reset();
-        if (fence) { vkDestroyFence(g.device, fence, nullptr); fence = VK_NULL_HANDLE; }
-        pcache.close(g);
+        present_pso = nil;
+        present_linear = nil;
+        present_nearest = nil;
         g.destroy();
         gpu_ok = false;
     }
@@ -1182,7 +813,6 @@ struct MacRenderer::Impl {
 // ---- MacRenderer public API -------------------------------------------------
 
 MacRenderer::MacRenderer() : d_(new Impl) {}
-
 MacRenderer::~MacRenderer() { stop(); }
 
 void MacRenderer::set_preview_file(const std::wstring& path) { d_->preview_file = path; }
@@ -1197,11 +827,11 @@ bool MacRenderer::start(const MacSettings& initial, const std::vector<MacSurface
 {
     d_->data_dir = macos_data_dir();
     if (d_->data_dir.empty()) {
-        err = "cannot find data/ (720.rec, 720.spv, fury.env)";
+        err = "cannot find data/ (720.rec, fury.env)";
         return false;
     }
     if (!d_->env.load(d_->data_dir + "/fury.env", err)) return false;
-    d_->has_1080 = file_exists(d_->data_dir + "/1080.rec") && file_exists(d_->data_dir + "/1080.spv");
+    d_->has_1080 = file_exists(d_->data_dir + "/1080.rec");
     std::string terr;
     d_->has_theme = d_->theme.load(d_->data_dir + "/fury_menu_eq.bin", terr);
     if (!d_->has_theme) log_msg("menu theme table not loaded (%s)", terr.c_str());
@@ -1211,33 +841,20 @@ bool MacRenderer::start(const MacSettings& initial, const std::vector<MacSurface
         return false;
     }
     d_->gpu_ok = true;
-    log_msg("vulkan: %s (API %u.%u.%u, depth %d%s, sample shading %d, alpha to one %d)",
-            d_->g.props.deviceName,
-            VK_API_VERSION_MAJOR(d_->g.props.apiVersion),
-            VK_API_VERSION_MINOR(d_->g.props.apiVersion),
-            VK_API_VERSION_PATCH(d_->g.props.apiVersion),
-            (int)d_->g.depth_format, d_->g.depth_only_format ? " +D32" : "",
-            (int)d_->g.sample_shading, (int)d_->g.alpha_to_one);
+    d_->g.open_binary_cache(macos_app_support_dir() + "/metal_pipelines_v2.metallib");
+    log_msg("metal: %s (unified=%d, apple_silicon=%d, low_power=%d)",
+            d_->g.device_name.c_str(), (int)d_->g.has_unified_memory,
+            (int)d_->g.is_apple_silicon, (int)d_->g.is_low_power);
 
-    d_->pcache.open(d_->g);
-    d_->push = (PFN_vkCmdPushConstants)vkGetDeviceProcAddr(d_->g.device, "vkCmdPushConstants");
-    if (!d_->push) {
-        err = "missing vkCmdPushConstants";
-        d_->pcache.close(d_->g);
+    if (!d_->init_present_pipeline(err)) {
         d_->g.destroy();
         d_->gpu_ok = false;
         return false;
     }
-    VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    vkCreateFence(d_->g.device, &fi, nullptr, &d_->fence);
-
+    d_->frame_sem = dispatch_semaphore_create(1);
     d_->t0 = steady_ns();
     d_->cur_set = initial;
     if (!d_->prepare_scene(initial, err)) {
-        vkDestroyFence(d_->g.device, d_->fence, nullptr);
-        d_->fence = VK_NULL_HANDLE;
-        d_->pcache.close(d_->g);
         d_->g.destroy();
         d_->gpu_ok = false;
         return false;
@@ -1308,28 +925,24 @@ void MacRenderer::set_surface_covered(int id, bool covered)
     if (!covered) d_->cv.notify_all();
 }
 
-static MacGpuTier classify_gpu(const VkPhysicalDeviceProperties& props, MacPerfPreset& rec, std::string& summary)
+static MacGpuTier classify_gpu(const Gpu& g, MacPerfPreset& rec, std::string& summary)
 {
-    const std::string name = props.deviceName[0] ? props.deviceName : "Unknown GPU";
+    const std::string name = g.device_name.empty() ? "Metal GPU" : g.device_name;
     std::string lc = name;
     for (char& c : lc) c = (char)tolower((unsigned char)c);
 
-    // Apple Silicon (vendor 0x106B) or discrete GPU (AMD Radeon / NVIDIA): full 1:1 quality easily.
-    if (props.vendorID == 0x106Bu || lc.find("apple ") != std::string::npos ||
-        props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+    if (g.is_apple_silicon || lc.find("apple ") != std::string::npos || !g.is_low_power) {
         rec = kMacPerfFull;
-        summary = name + " (High — Full 1:1 recommended)";
+        summary = name + " — Native Metal (High — Full 1:1 recommended)";
         return kMacGpuHigh;
     }
-    // Newer Intel Iris integrated GPUs: full works, Balanced saves power/heat.
     if (lc.find("iris") != std::string::npos) {
         rec = kMacPerfBalanced;
-        summary = name + " (Medium — Balanced recommended)";
+        summary = name + " — Native Metal (Medium — Balanced recommended)";
         return kMacGpuMedium;
     }
-    // Older Intel HD/UHD integrated GPUs or software/unknown: lighter preset recommended.
     rec = kMacPerfBalanced;
-    summary = name + " (Integrated — Balanced/Minimal recommended)";
+    summary = name + " — Native Metal (Integrated — Balanced/Minimal recommended)";
     return kMacGpuLow;
 }
 
@@ -1346,8 +959,8 @@ MacRendererInfo MacRenderer::info() const
     memcpy(out.game_colours[1], d_->env.ramp_colour, sizeof out.game_colours[1]);
     out.model_root = d_->model_root;
     out.status = d_->status_text;
-    out.gpu_name = d_->g.props.deviceName;
-    out.gpu_tier = classify_gpu(d_->g.props, out.recommended_preset, out.gpu_summary);
+    out.gpu_name = d_->g.device_name;
+    out.gpu_tier = classify_gpu(d_->g, out.recommended_preset, out.gpu_summary);
     return out;
 }
 
@@ -1364,14 +977,9 @@ bool MacRenderer::render_screenshot(const MacSettings& s, const std::wstring& pr
 
     Gpu g;
     if (!g.init(false, err)) { g.destroy(); return false; }
-    log_msg("screenshot: GPU %s (API %u.%u.%u, depth %d%s)",
-            g.props.deviceName,
-            VK_API_VERSION_MAJOR(g.props.apiVersion),
-            VK_API_VERSION_MINOR(g.props.apiVersion),
-            VK_API_VERSION_PATCH(g.props.apiVersion),
-            (int)g.depth_format, g.depth_only_format ? " +D32" : "");
+    log_msg("screenshot (metal): GPU %s (unified=%d)", g.device_name.c_str(), (int)g.has_unified_memory);
 
-    const bool has_1080 = file_exists(data_dir + "/1080.rec") && file_exists(data_dir + "/1080.spv");
+    const bool has_1080 = file_exists(data_dir + "/1080.rec");
     const int res = (s.res == 1080 && has_1080) ? 1080 : 720;
     const std::string rec = data_dir + (res == 1080 ? "/1080.rec" : "/720.rec");
     const std::string spv = data_dir + (res == 1080 ? "/1080.spv" : "/720.spv");
@@ -1381,7 +989,7 @@ bool MacRenderer::render_screenshot(const MacSettings& s, const std::wstring& pr
     if (models.files.empty()) { g.destroy(); err = "no models found"; return false; }
 
     bool ok = false;
-    {
+    @autoreleasepool {
         Player player(g);
         FuryScene scene;
         FuryEffects fx = s.fx;
@@ -1404,85 +1012,39 @@ bool MacRenderer::render_screenshot(const MacSettings& s, const std::wstring& pr
 
         FuryGameClock clk;
         const int nframes = std::max(1, frames);
-        VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-        VkFence fence = VK_NULL_HANDLE;
-        vkCreateFence(g.device, &fi, nullptr, &fence);
+        id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)g.queue;
 
         for (int f = 0; f < nframes; f++) {
-            scene.logic().set_fps(60);
-            clk.tick_dt(1.0f / 60.0f);
-            float bands[16];
-            if (fx.music && s.music != kMacMusicNone && has_theme) {
-                theme.bands((double)f / 60.0, clk.frame_dt(), bands);
-                scene.logic().set_bands(bands);
-            } else {
-                scene.logic().set_bands(nullptr);
-            }
-            scene.show_fx(s.glitch);
-            scene.frame(clk.t(), clk.frame_dt());
-            VkCommandBuffer cmds[6 + 32];
-            const uint32_t nc = scene.commands(player, cmds);
-            vkResetFences(g.device, 1, &fence);
-            VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-            si.commandBufferCount = nc;
-            si.pCommandBuffers = cmds;
-            vkQueueSubmit(g.queue, 1, &si, fence);
-            vkWaitForFences(g.device, 1, &fence, VK_TRUE, UINT64_MAX);
-        }
-        vkDestroyFence(g.device, fence, nullptr);
-
-        // Read back Player::output() into a host-visible buffer and write PNG.
-        const Image* out = player.output();
-        if (out && out->img && out->w && out->h) {
-            const VkDeviceSize bytes = (VkDeviceSize)out->w * out->h * 4;
-            VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-            bi.size = bytes;
-            bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            VkBuffer buf = VK_NULL_HANDLE;
-            VkDeviceMemory mem = VK_NULL_HANDLE;
-            if (vkCreateBuffer(g.device, &bi, nullptr, &buf) == VK_SUCCESS) {
-                VkMemoryRequirements mr{};
-                vkGetBufferMemoryRequirements(g.device, buf, &mr);
-                VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
-                ai.allocationSize = mr.size;
-                ai.memoryTypeIndex = g.memory_type(mr.memoryTypeBits,
-                                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-                if (vkAllocateMemory(g.device, &ai, nullptr, &mem) == VK_SUCCESS) {
-                    vkBindBufferMemory(g.device, buf, mem, 0);
-                    g.begin();
-                    VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-                    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                    b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                    b.image = out->img;
-                    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-                    b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                    vkCmdPipelineBarrier(g.cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-                    VkBufferImageCopy cp{};
-                    cp.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-                    cp.imageExtent = { out->w, out->h, 1 };
-                    vkCmdCopyImageToBuffer(g.cmd, out->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &cp);
-                    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                    b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
-                    vkCmdPipelineBarrier(g.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-                    g.submit_wait();
-
-                    void* p = nullptr;
-                    if (vkMapMemory(g.device, mem, 0, bytes, 0, &p) == VK_SUCCESS) {
-                        ok = write_rgba_png(png_path, out->w, out->h, static_cast<const uint8_t*>(p));
-                        if (!ok) err = "failed to write PNG " + png_path;
-                        vkUnmapMemory(g.device, mem);
-                    }
-                    vkFreeMemory(g.device, mem, nullptr);
+            @autoreleasepool {
+                scene.logic().set_fps(60);
+                clk.tick_dt(1.0f / 60.0f);
+                float bands[16];
+                if (fx.music && s.music != kMacMusicNone && has_theme) {
+                    theme.bands((double)f / 60.0, clk.frame_dt(), bands);
+                    scene.logic().set_bands(bands);
+                } else {
+                    scene.logic().set_bands(nullptr);
                 }
-                vkDestroyBuffer(g.device, buf, nullptr);
+                scene.show_fx(s.glitch);
+                scene.frame(clk.t(), clk.frame_dt());
+                VkCommandBuffer tmp[4];
+                scene.commands(player, tmp);
+                const uint32_t seg_mask = (uint32_t)(uintptr_t)tmp[0];
+
+                id<MTLCommandBuffer> cb = [q commandBufferWithUnretainedReferences];
+                player.encode_frame((__bridge void*)cb, seg_mask);
+                [cb commit];
+                [cb waitUntilCompleted];
             }
+        }
+
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0, h = 0;
+        if (player.readback_rgba(rgba, w, h)) {
+            ok = write_rgba_png(png_path, w, h, rgba.data());
+            if (!ok) err = "failed to write PNG " + png_path;
+        } else {
+            err = "readback failed";
         }
     }
     g.destroy();

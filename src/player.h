@@ -3,6 +3,9 @@
 // in SPIR-V (frame.spv). Translations of RSX state follow the port's Vulkan
 // backend (ps3recomp rsx_vulkan_backend.c, MIT).
 #pragma once
+#ifdef FURIA_METAL_BACKEND
+#include "furia_metal_player.h"
+#else
 #include "vk.h"
 
 #include <atomic>
@@ -488,3 +491,4 @@ private:
                         const uint8_t* vs, uint32_t vs_n, const VkViewport& vp, uint32_t rw, uint32_t rh,
                         std::string& why) const;
 };
+#endif   // FURIA_METAL_BACKEND

@@ -1,5 +1,5 @@
-// FURIA-LWP for macOS: native Cocoa desktop wallpaper host around the shared
-// src/ Vulkan core (via MoltenVK).
+// FURIA-LWP for macOS: native Cocoa + Metal desktop wallpaper host around the
+// shared src/ simulation core.
 //
 // Desktop mode (default): one borderless NSWindow per display (or primary
 // only, [macos] all_displays) at kCGDesktopWindowLevel + 1 (above macOS's
@@ -153,6 +153,8 @@ void print_usage()
 @interface FuriaMetalView : NSView
 @property (nonatomic, assign) int slotId;
 @property (nonatomic, assign) MacRenderer* renderer;
+@property (nonatomic, assign) uint32_t backingWidth;
+@property (nonatomic, assign) uint32_t backingHeight;
 @property (nonatomic, readonly) CAMetalLayer* metalLayer;
 - (void)syncDrawableSize;
 @end
@@ -171,6 +173,8 @@ void print_usage()
     CAMetalLayer* l = [CAMetalLayer layer];
     l.pixelFormat = MTLPixelFormatBGRA8Unorm;
     l.framebufferOnly = YES;
+    l.maximumDrawableCount = 2;
+    l.displaySyncEnabled = NO;
     return l;
 }
 
@@ -187,7 +191,11 @@ void print_usage()
     CGSize pts = self.bounds.size;
     uint32_t pw = (uint32_t)std::max(1.0, floor(pts.width * scale + 0.5));
     uint32_t ph = (uint32_t)std::max(1.0, floor(pts.height * scale + 0.5));
-    l.drawableSize = CGSizeMake(pw, ph);
+    self.backingWidth = pw;
+    self.backingHeight = ph;
+    // Do NOT force full 5K Retina drawableSize here — MacRenderer sets the
+    // optimal aspect-capped drawableSize (matching rendered 720p/1080p) so
+    // QuartzCore/DCP performs the final display upscale in hardware for free!
     if (self.renderer) self.renderer->resize_surface(self.slotId, pw, ph);
 }
 
@@ -399,8 +407,8 @@ void print_usage()
             MacSurfaceSpec sp;
             sp.id = view.slotId;
             sp.layer = view.metalLayer;
-            sp.width = (uint32_t)view.metalLayer.drawableSize.width;
-            sp.height = (uint32_t)view.metalLayer.drawableSize.height;
+            sp.width = view.backingWidth;
+            sp.height = view.backingHeight;
             sp.letterbox = false;
             specsOut->push_back(sp);
         }
@@ -445,8 +453,8 @@ void print_usage()
         MacSurfaceSpec sp;
         sp.id = view.slotId;
         sp.layer = view.metalLayer;
-        sp.width = (uint32_t)view.metalLayer.drawableSize.width;
-        sp.height = (uint32_t)view.metalLayer.drawableSize.height;
+        sp.width = view.backingWidth;
+        sp.height = view.backingHeight;
         sp.letterbox = true;
         specsOut->push_back(sp);
     }

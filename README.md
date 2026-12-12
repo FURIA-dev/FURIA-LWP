@@ -2,9 +2,9 @@
 
 WipEout HD Fury's menu backdrop as an animated Windows / macOS desktop and Android background:
 the particle ships, camera shots, morphs, glitches and music reaction of
-`BackgroundAnimFury`, drawn natively with Vulkan to match the game 1:1.
+`BackgroundAnimFury`, drawn natively with Vulkan (Windows/Android) and Metal (macOS) to match the game 1:1.
 
-Windows 10/11, macOS (10.14+ Intel / 11.0+ Apple Silicon, via MoltenVK), or Android, with a Vulkan-capable GPU. Not the game, not a port of it, not
+Windows 10/11 (Vulkan), macOS 10.14+ Intel / 11.0+ Apple Silicon (native Metal), or Android (Vulkan). Not the game, not a port of it, not
 an emulator, and no game files are included.
 
 > **Work in progress.** It is not fully optimised
@@ -98,16 +98,15 @@ The result is `build/android/furia-lwp.apk`, signed with the debug key.
 [`android/README.md`](android/README.md) has the details, the overrides
 and release signing.
 
-**macOS** (Apple Silicon macOS 11+ or Intel macOS 10.14+ via MoltenVK; requires Xcode Command Line Tools and MoltenVK):
+**macOS** (Apple Silicon macOS 11+ or Intel macOS 10.14+ on native Metal; requires only Xcode Command Line Tools — no Homebrew or MoltenVK):
 
 ```bash
-brew install molten-vk
 bash macos/build-macos.sh
 ```
 
-The result is `build/macos/FURIA-LWP.app` (self-contained with MoltenVK, `data/`,
-and the example models). [`macos/README.md`](macos/README.md) has the details,
-CLI switches, and Mac audio reactivity notes (macOS 14.2+).
+The result is `build/macos/FURIA-LWP.app` (self-contained with `data/` and the
+example models; supports `ARCH=arm64|x86_64|universal`). [`macos/README.md`](macos/README.md)
+has the details, CLI switches, and Mac audio reactivity notes (macOS 14.2+).
 
 `docs/` has the working notes: [status](docs/STATUS.md), the
 [renderer](docs/renderer.md), the [backdrop's logic](docs/background_logic.md),
