@@ -3452,12 +3452,73 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
         }
     };
 
+    auto clear_slot_now = [&](uint32_t sidx, const float rgba[4]) {
+        TexSlot& s = d_->slots[sidx];
+        if (!s.tex || !s.needs_rt) return;
+        end_render();
+        const uint32_t nmips = (s.alias_parent >= 0) ? 1u : s.mips;
+        for (uint32_t m = 0; m < nmips; m++) {
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = s.tex;
+            rp.colorAttachments[0].level = m;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
+            id<MTLRenderCommandEncoder> ce = [cb renderCommandEncoderWithDescriptor:rp];
+            [ce endEncoding];
+        }
+        if (s.has_ms && s.ms_tex) {
+            MTLRenderPassDescriptor* mrp = [MTLRenderPassDescriptor renderPassDescriptor];
+            mrp.colorAttachments[0].texture = s.ms_tex;
+            mrp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            mrp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            mrp.colorAttachments[0].clearColor = MTLClearColorMake(rgba[0], rgba[1], rgba[2], rgba[3]);
+            id<MTLRenderCommandEncoder> mce = [cb renderCommandEncoderWithDescriptor:mrp];
+            [mce endEncoding];
+            s.ms_state = 2;
+        }
+    };
+
+    // On Apple Silicon, freshly allocated MTLStorageModePrivate render targets
+    // read back as (255, 0, 255, 255) magenta until their first clear or full
+    // overwrite. Zero-clear newly allocated targets (e.g. after suspend_targets
+    // or lazy reclamation) before any pass can sample, blit, swap, or blend them.
+    auto alloc_slot = [&](uint32_t sidx, bool will_overwrite_full) {
+        if (sidx >= d_->slots.size()) return;
+        TexSlot& s = d_->slots[sidx];
+        if (s.tex) return;
+        if (s.alias_parent >= 0) {
+            const uint32_t p = (uint32_t)s.alias_parent;
+            const bool p_was_null = (d_->slots[p].tex == nil);
+            d_->ensure_slot_allocated(sidx);
+            if (p_was_null && d_->slots[p].tex && d_->slots[p].needs_rt) {
+                const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                clear_slot_now(p, zero);
+            }
+            return;
+        }
+        d_->ensure_slot_allocated(sidx);
+        if (!will_overwrite_full && s.tex && s.needs_rt) {
+            const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            clear_slot_now(sidx, zero);
+        }
+    };
+
+    auto flush_pending_clear = [&](uint32_t sidx) {
+        if (sidx >= d_->slots.size()) return;
+        TexSlot& s = d_->slots[sidx];
+        if (s.pending_clear && s.tex) {
+            clear_slot_now(sidx, s.clear_rgba);
+            s.pending_clear = false;
+        }
+    };
+
     auto run_ops = [&](const std::vector<Op>& ops) {
         for (const Op& op : ops) {
             switch (op.kind) {
             case OpKind::ClearColor: {
                 const uint32_t sidx = op.target_slots[0];
-                d_->ensure_slot_allocated(sidx);
+                alloc_slot(sidx, true);
                 TexSlot& ts = d_->slots[sidx];
                 // Fold the clear directly into the next draw's MTLLoadActionClear!
                 ts.pending_clear = true;
@@ -3471,19 +3532,21 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
             }
             case OpKind::SwapSlots: {
                 end_render();
-                d_->ensure_slot_allocated(op.src_slot);
-                d_->ensure_slot_allocated(op.dst_slot);
+                alloc_slot(op.src_slot, false);
+                alloc_slot(op.dst_slot, false);
                 TexSlot& a = d_->slots[op.src_slot];
                 TexSlot& b = d_->slots[op.dst_slot];
                 std::swap(a.tex, b.tex);
                 std::swap(a.srgb_tex, b.srgb_tex);
                 std::swap(a.pending_clear, b.pending_clear);
+                for (int k = 0; k < 4; k++) std::swap(a.clear_rgba[k], b.clear_rgba[k]);
                 break;
             }
             case OpKind::BlitCopy: {
                 end_render();
-                d_->ensure_slot_allocated(op.src_slot);
-                d_->ensure_slot_allocated(op.dst_slot);
+                alloc_slot(op.src_slot, false);
+                flush_pending_clear(op.src_slot);
+                alloc_slot(op.dst_slot, false);
                 d_->ensure_grid(cb, op.src_slot);
                 TexSlot& src = d_->slots[op.src_slot];
                 TexSlot& dst = d_->slots[op.dst_slot];
@@ -3495,12 +3558,14 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
                               toTexture:dst.tex destinationSlice:0 destinationLevel:op.dst_mip
                       destinationOrigin:MTLOriginMake(0, 0, 0)];
                     [bl endEncoding];
+                    if (dst.mips == 1 && op.copy_w == dst.w && op.copy_h == dst.h) dst.pending_clear = false;
                 }
                 break;
             }
             case OpKind::ComputeExposure: {
                 end_render();
-                d_->ensure_slot_allocated(op.src_slot);
+                alloc_slot(op.src_slot, false);
+                flush_pending_clear(op.src_slot);
                 id<MTLTexture> src_tex = d_->slots[op.src_slot].tex;
                 if (src_tex && d_->has_compute_expo && d_->read_buf) {
                     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -3537,12 +3602,15 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
             case OpKind::DrawBlend: {
                 if (op.sc.width == 0 || op.sc.height == 0) break;
 
-                // Ensure sampled textures are allocated & their MSAA grids are current BEFORE opening pass.
+                // Ensure sampled textures are allocated, cleared if freshly created,
+                // and their MSAA grids are current BEFORE opening pass.
                 id<MTLTexture> bind_tex[16]{};
                 bool need_close_for_dep = false;
                 for (uint32_t m = op.ps_tex_mask; m; m &= m - 1) {
                     const uint32_t u = (uint32_t)__builtin_ctz(m);
                     const uint32_t sidx = op.tex_slots[u];
+                    alloc_slot(sidx, false);
+                    flush_pending_clear(sidx);
                     TexSlot& ts = d_->slots[sidx];
                     if (ts.has_ms && ts.ms_state == 1) {
                         end_render();
@@ -3551,7 +3619,8 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
                     bind_tex[u] = d_->slot_tex_for_sample(sidx, op.tex_srgb[u]);
                     if (enc) {
                         for (uint32_t i = 0; i < cur_nrt; i++)
-                            if (cur_rt[i] == bind_tex[u] || cur_rt[i] == ts.tex) need_close_for_dep = true;
+                            if (cur_rt[i] == bind_tex[u] || cur_rt[i] == ts.tex || cur_rt[i].parentTexture == ts.tex)
+                                need_close_for_dep = true;
                     }
                 }
 
@@ -3560,7 +3629,8 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
                 bool any_pending_clear = false;
                 for (uint32_t i = 0; i < op.ntargets; i++) {
                     const uint32_t sidx = op.target_slots[i];
-                    d_->ensure_slot_allocated(sidx);
+                    const bool full_ow = op.load_dont_care && d_->slots[sidx].alias_parent < 0 && d_->slots[sidx].mips == 1;
+                    alloc_slot(sidx, full_ow);
                     TexSlot& ts = d_->slots[sidx];
                     if (sidx < d_->slot_last_used.size()) d_->slot_last_used[sidx] = d_->frame_num;
                     if (ts.alias_parent >= 0 && (size_t)ts.alias_parent < d_->slot_last_used.size())
@@ -3718,12 +3788,30 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
     }
 
     // Reclaim lazy glitch/start-effect targets that haven't been touched for >120 frames (2 s).
+    // Purge aliased mip views together with their parent so no child can ever hold a view of
+    // an emptied parent texture.
     if ((d_->frame_num & 63u) == 0) {
         for (size_t i = 0; i < d_->slots.size(); i++) {
             TexSlot& s = d_->slots[i];
-            if (s.lazy && s.tex && d_->frame_num - d_->slot_last_used[i] > 120) {
-                purge_tex_slot(s);
+            if (!s.lazy || !s.tex || s.alias_parent >= 0) continue;
+            if (d_->frame_num - d_->slot_last_used[i] <= 120) continue;
+            bool child_active = false;
+            for (size_t j = 0; j < d_->slots.size(); j++) {
+                if (d_->slots[j].alias_parent == (int)i &&
+                    d_->frame_num - d_->slot_last_used[j] <= 120) {
+                    child_active = true;
+                    break;
+                }
             }
+            if (child_active) continue;
+            for (size_t j = 0; j < d_->slots.size(); j++) {
+                if (d_->slots[j].alias_parent == (int)i) {
+                    purge_tex_slot(d_->slots[j]);
+                    d_->slots[j].pending_clear = false;
+                }
+            }
+            purge_tex_slot(s);
+            s.pending_clear = false;
         }
     }
 }
@@ -3731,7 +3819,10 @@ void Player::encode_frame(void* mtl_command_buffer, uint32_t segments)
 void Player::purge_lazy_targets()
 {
     for (TexSlot& s : d_->slots) {
-        if (s.lazy) purge_tex_slot(s);
+        if (s.lazy || (s.alias_parent >= 0 && d_->slots[(size_t)s.alias_parent].lazy)) {
+            purge_tex_slot(s);
+            s.pending_clear = false;
+        }
     }
 }
 
@@ -3739,11 +3830,12 @@ void Player::suspend_targets()
 {
     for (TexSlot& s : d_->slots) {
         // Keep static sampled textures (32x32 particle sprite & 1x1 dummy) intact;
-        // release all render targets and snapshots (~35-45 MB GPU VRAM) and immediately
-        // return physical pages to macOS IOGPU via MTLPurgeableStateEmpty.
-        if (s.needs_rt || s.kind == 2) {
+        // release all render targets, snapshots, and mip views (~35-180 MB GPU VRAM)
+        // and immediately return physical pages to macOS IOGPU via MTLPurgeableStateEmpty.
+        // Freshly reallocated textures are zero-cleared on first use in encode_frame().
+        if (s.needs_rt || s.kind == 2 || s.alias_parent >= 0) {
             purge_tex_slot(s);
-            s.pending_clear = true;
+            s.pending_clear = false;
             s.clear_rgba[0] = s.clear_rgba[1] = s.clear_rgba[2] = s.clear_rgba[3] = 0.0f;
             if (s.has_ms) s.ms_state = 2;
         }

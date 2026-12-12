@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -198,8 +199,10 @@ void MacAudioCapture::push_rt_interleaved(const float* samples, uint32_t frames,
     const uint32_t n = frames < avail ? frames : avail;
     bool nonzero = false;
     for (uint32_t i = 0; i < n; i++) {
-        const float l = samples[i * channels];
-        const float ri = channels > 1 ? samples[i * channels + 1] : l;
+        float l = samples[i * channels];
+        float ri = channels > 1 ? samples[i * channels + 1] : l;
+        if (!std::isfinite(l)) l = 0.0f;
+        if (!std::isfinite(ri)) ri = 0.0f;
         const uint32_t idx = (w & (kRingFrames - 1)) * 2;
         ring_[idx] = l;
         ring_[idx + 1] = ri;
@@ -221,7 +224,9 @@ void MacAudioCapture::push_rt_planar(const float* left, const float* right, uint
     const uint32_t n = frames < avail ? frames : avail;
     bool nonzero = false;
     for (uint32_t i = 0; i < n; i++) {
-        const float l = left[i], ri = right[i];
+        float l = left[i], ri = right[i];
+        if (!std::isfinite(l)) l = 0.0f;
+        if (!std::isfinite(ri)) ri = 0.0f;
         const uint32_t idx = (w & (kRingFrames - 1)) * 2;
         ring_[idx] = l;
         ring_[idx + 1] = ri;
