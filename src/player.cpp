@@ -15,6 +15,8 @@
 
 #ifdef _WIN32
 #include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
 #endif
 
 // ---- FURY_MEM_LOG -----------------------------------------------------------
@@ -33,6 +35,15 @@ FILE* fury_mem_log()
 }
 
 #ifndef _WIN32
+#ifdef __APPLE__
+size_t fury_private_bytes()
+{
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (size_t)info.phys_footprint;
+}
+#else
 // Elsewhere (Android): the process's private memory as /proc reads it
 // (Private_Clean + Private_Dirty of smaps_rollup, kB), 0 when unreadable; no
 // per-process GPU counter (-1).
@@ -47,6 +58,7 @@ size_t fury_private_bytes()
     fclose(f);
     return kb * 1024;
 }
+#endif
 
 double fury_dedicated_bytes() { return -1; }
 #else
@@ -181,6 +193,24 @@ bool Gpu::init(bool want_surface, std::string& err)
 #ifdef __ANDROID__
     if (!vk_load_global()) { err = "no libvulkan.so"; return false; }
     const char* iext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME };
+#elif defined(__APPLE__)
+    if (!vk_load_global()) { err = "no libMoltenVK.dylib or libvulkan.1.dylib"; return false; }
+    std::vector<const char*> iext_v;
+    if (want_surface) {
+        iext_v.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        iext_v.push_back(VK_EXT_METAL_SURFACE_EXTENSION_NAME);
+    }
+    bool has_port_enum = false;
+    if (vkEnumerateInstanceExtensionProperties) {
+        uint32_t en = 0;
+        if (vkEnumerateInstanceExtensionProperties(nullptr, &en, nullptr) == VK_SUCCESS && en) {
+            std::vector<VkExtensionProperties> ep(en);
+            if (vkEnumerateInstanceExtensionProperties(nullptr, &en, ep.data()) == VK_SUCCESS)
+                for (const VkExtensionProperties& e : ep)
+                    if (!strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) { has_port_enum = true; break; }
+        }
+    }
+    if (has_port_enum) iext_v.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
 #else
     if (!vk_load_global()) { err = "no vulkan-1.dll"; return false; }
     const char* iext[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_WIN32_SURFACE_EXTENSION_NAME };
@@ -190,8 +220,14 @@ bool Gpu::init(bool want_surface, std::string& err)
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pApplicationInfo = &app;
+#ifdef __APPLE__
+    if (has_port_enum) ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    ici.enabledExtensionCount = (uint32_t)iext_v.size();
+    ici.ppEnabledExtensionNames = iext_v.data();
+#else
     ici.enabledExtensionCount = want_surface ? 2 : 0;
     ici.ppEnabledExtensionNames = iext;
+#endif
     if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) { err = "vkCreateInstance failed (needs Vulkan 1.3)"; return false; }
     vk_load_instance(instance);
 
@@ -258,11 +294,29 @@ bool Gpu::init(bool want_surface, std::string& err)
         f2.features.depthClamp = have.depthClamp;
     }
 #endif
+#ifdef __APPLE__
+    std::vector<const char*> dext_v;
+    if (want_surface) dext_v.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    if (vkEnumerateDeviceExtensionProperties) {
+        uint32_t en = 0;
+        if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, nullptr) == VK_SUCCESS && en) {
+            std::vector<VkExtensionProperties> ep(en);
+            if (vkEnumerateDeviceExtensionProperties(phys, nullptr, &en, ep.data()) == VK_SUCCESS)
+                for (const VkExtensionProperties& e : ep)
+                    if (!strcmp(e.extensionName, "VK_KHR_portability_subset")) { dext_v.push_back("VK_KHR_portability_subset"); break; }
+        }
+    }
+    VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    dci.pNext = &f2;
+    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = (uint32_t)dext_v.size(); dci.ppEnabledExtensionNames = dext_v.data();
+#else
     const char* dext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = want_surface ? 1 : 0; dci.ppEnabledExtensionNames = dext;
+#endif
     if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) { err = "vkCreateDevice failed"; return false; }
     vk_load_device(device);
     vkGetDeviceQueue(device, family, 0, &queue);

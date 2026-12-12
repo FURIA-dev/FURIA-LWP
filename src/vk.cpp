@@ -4,6 +4,9 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <cstdlib>
+#endif
 #endif
 
 #define VK_DEFINE(name) PFN_##name name;
@@ -20,6 +23,28 @@ bool vk_load_global()
     HMODULE m = LoadLibraryA("vulkan-1.dll");
     if (!m) return false;
     s_gipa = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(m, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+    const char* env = std::getenv("FURIA_VULKAN_LIB");
+    const char* cand[] = {
+        env && *env ? env : nullptr,
+        "@executable_path/../Frameworks/libMoltenVK.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        "/usr/local/opt/molten-vk/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+        "libvulkan.1.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+    };
+    void* m = nullptr;
+    for (const char* p : cand) {
+        if (!p) continue;
+        m = dlopen(p, RTLD_NOW | RTLD_LOCAL);   // kept loaded for the process's life
+        if (m) break;
+    }
+    if (!m) return false;
+    s_gipa = (PFN_vkGetInstanceProcAddr)dlsym(m, "vkGetInstanceProcAddr");
 #else
     void* m = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);   // kept loaded for the process's life
     if (!m) return false;
