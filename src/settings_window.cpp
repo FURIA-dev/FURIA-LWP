@@ -87,7 +87,7 @@ bool settings_set_run(bool on)
 // ---- the controls -------------------------------------------------------------
 
 enum {
-    IDC_RES720 = 100, IDC_RES1080, IDC_GLITCH, IDC_RUN, IDC_SLIDER, IDC_SLIDER_VAL, IDC_SOURCE,
+    IDC_RES = 100, IDC_GLITCH, IDC_RUN, IDC_SLIDER, IDC_SLIDER_VAL, IDC_SOURCE,
     IDC_DEFAULT, IDC_SAVE, IDC_APPLY, IDC_TREE, IDC_OPENFOLDER, IDC_STATUS, IDC_PREVIEW, IDC_HOLD,
     IDC_COL_GAME, IDC_COL_HUE, IDC_COL_CUSTOM, IDC_HUE, IDC_HUE_VAL, IDC_PICK_P, IDC_PICK_R,
     IDC_SW_HUE_P, IDC_SW_HUE_R, IDC_SW_P, IDC_SW_R, IDC_MORPH_WAIT,
@@ -148,7 +148,7 @@ struct Window {
     std::vector<Ctl> ctls;
     HWND groups[8]{};
     HWND fx_box[32]{}, fx_hint[32]{};
-    HWND res720 = nullptr, res1080 = nullptr, glitch = nullptr, run = nullptr, slider = nullptr, slider_val = nullptr,
+    HWND res_combo = nullptr, res_hint = nullptr, glitch = nullptr, run = nullptr, slider = nullptr, slider_val = nullptr,
          slider_label = nullptr, slider_hint = nullptr, source = nullptr, glitch_hint = nullptr, res_label = nullptr,
          post_note = nullptr, bdefault = nullptr, bsave = nullptr, bapply = nullptr;
     // The model tree: the root's scan (fury_models_scan, pre-order), each
@@ -194,6 +194,27 @@ HWND add_hint(const wchar_t* text) { return add(2, L"STATIC", text, SS_LEFT | SS
 
 void set_check(HWND h, bool on) { SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); }
 bool checked(HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+
+int selected_res()
+{
+    const LRESULT idx = SendMessageW(g_w.res_combo, CB_GETCURSEL, 0, 0);
+    if (idx == CB_ERR) return 0;
+    const LRESULT data = SendMessageW(g_w.res_combo, CB_GETITEMDATA, (WPARAM)idx, 0);
+    return data == CB_ERR ? 0 : (int)data;
+}
+
+bool select_res(int target)
+{
+    const LRESULT cnt = SendMessageW(g_w.res_combo, CB_GETCOUNT, 0, 0);
+    for (LRESULT i = 0; i < cnt; i++) {
+        if ((int)SendMessageW(g_w.res_combo, CB_GETITEMDATA, (WPARAM)i, 0) == target) {
+            SendMessageW(g_w.res_combo, CB_SETCURSEL, (WPARAM)i, 0);
+            return true;
+        }
+    }
+    if (cnt > 0) SendMessageW(g_w.res_combo, CB_SETCURSEL, 0, 0);
+    return false;
+}
 
 // The model hold's steps (seconds; finer at the low end): 0 is the game's.
 const int kHoldSteps[] = { 0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 300, 420, 600 };
@@ -581,8 +602,29 @@ void create_controls()
     Window& w = g_w;
     w.groups[0] = add(0, L"BUTTON", L"Display", BS_GROUPBOX, -1);
     w.res_label = add(3, L"STATIC", L"Resolution:", SS_LEFT, -1);
-    w.res720 = add(1, L"BUTTON", L"720p", BS_AUTORADIOBUTTON | WS_TABSTOP | WS_GROUP, IDC_RES720);
-    w.res1080 = add(1, L"BUTTON", L"1080p", BS_AUTORADIOBUTTON, IDC_RES1080);
+    w.res_combo = add(8, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP | WS_GROUP, IDC_RES);
+    {
+        auto add_res = [&](const std::wstring& label, int tag) {
+            const LRESULT i = SendMessageW(w.res_combo, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+            if (i != CB_ERR && i != CB_ERRSPACE) SendMessageW(w.res_combo, CB_SETITEMDATA, (WPARAM)i, (LPARAM)tag);
+        };
+        const uint32_t aw = w.host.has_1080 && w.host.auto_w ? w.host.auto_w : 1280;
+        const uint32_t ah = w.host.has_1080 && w.host.auto_h ? w.host.auto_h : 720;
+        add_res(L"Auto \x2014 Match (" + std::to_wstring(aw) + L"\x00D7" + std::to_wstring(ah) + L")", 0);
+        add_res(L"720p (1280\x00D7" L"720, 2\x00D7 MSAA)", 720);
+        if (w.host.has_1080) {
+            add_res(L"1080p (1920\x00D7" L"1080)", 1080);
+            add_res(L"1440p (2560\x00D7" L"1440)", 1440);
+            add_res(L"4K (3840\x00D7" L"2160)", 2160);
+            add_res(L"5K (5120\x00D7" L"2880)", 2880);
+        }
+    }
+    {
+        const std::wstring rh = !w.host.res_hint.empty() ? w.host.res_hint
+                              : w.host.has_1080 ? L"Auto matches your monitor; pick another preset to trade sharpness and GPU load."
+                                                : L"1080p data not found: playing 720p (2\x00D7 MSAA).";
+        w.res_hint = add_hint(rh.c_str());
+    }
     w.glitch = add_check(L"Glitch effect", IDC_GLITCH);
     w.glitch_hint = add_hint(L"The backdrop's sub-effect passes, as the game draws them.");
     w.run = add_check(L"Start with Windows", IDC_RUN);
@@ -659,8 +701,7 @@ void create_controls()
 void show_view(const SettingsView& v)
 {
     Window& w = g_w;
-    set_check(w.res720, v.res != 1080);
-    set_check(w.res1080, v.res == 1080);
+    select_res(w.host.has_1080 ? v.res : (v.res == 720 ? 720 : 0));
     set_check(w.glitch, v.glitch);
     for (int i = 0; i < kNumFx; i++) {
         const int k = key_index(kFx[i].key);
@@ -682,7 +723,7 @@ SettingsView read_view()
 {
     Window& w = g_w;
     SettingsView v = w.applied;
-    v.res = checked(w.res1080) ? 1080 : 720;
+    v.res = selected_res();
     v.glitch = checked(w.glitch);
     for (int i = 0; i < kNumFx; i++) v.fx.set(kFx[i].key, checked(w.fx_box[key_index(kFx[i].key)]));
     v.fx.glitch = v.glitch;
@@ -834,11 +875,16 @@ void layout()
     int x = margin, y = margin;
     int y0 = y;
     y += head;
-    const int lw = text_width(w.res_label) + S(10);
-    put(w.res_label, x + pad, y + S(2), lw, line);
-    put(w.res720, x + pad + lw, y, S(70), line + S(4));
-    put(w.res1080, x + pad + lw + S(76), y, S(80), line + S(4));
-    y += row;
+    const int lw = text_width(w.res_label) + S(8);
+    const int combo_h = line + S(8);
+    put(w.res_label, x + pad, y + S(4), lw, line);
+    put(w.res_combo, x + pad + lw, y, inner - lw, S(200));
+    y += combo_h + S(6);
+    {
+        const int rhh = text_height(w.res_hint, inner);
+        put(w.res_hint, x + pad, y - S(2), inner, rhh);
+        y += rhh + S(4);
+    }
     put(w.glitch, x + pad, y, inner, line + S(4));
     y += row;
     hint(w.glitch_hint, x + pad, y);
@@ -1034,7 +1080,7 @@ void start_preview(int i)
 
 bool is_hint(HWND h)
 {
-    if (h == g_w.glitch_hint || h == g_w.slider_hint || h == g_w.source || h == g_w.post_note || h == g_w.models_hint ||
+    if (h == g_w.res_hint || h == g_w.glitch_hint || h == g_w.slider_hint || h == g_w.source || h == g_w.post_note || h == g_w.models_hint ||
         h == g_w.hold_hint || h == g_w.colours_hint)
         return true;
     for (HWND x : g_w.fx_hint) if (x && x == h) return true;
@@ -1170,7 +1216,6 @@ DWORD WINAPI thread_proc(void*)
         set_status(w.host.model_root.empty() ? L"No models folder found." : L"No models in " + w.host.model_root + L".");
     }
     if (!w.host.status.empty()) set_status(w.host.status);
-    if (!w.host.has_1080) EnableWindow(w.res1080, FALSE);
     if (!w.host.has_fx) { EnableWindow(w.glitch, FALSE); EnableWindow(w.glitch_hint, FALSE); }
     w.applied = w.host.current ? w.host.current() : SettingsView();
     w.music = w.applied.music;
@@ -1186,7 +1231,7 @@ DWORD WINAPI thread_proc(void*)
                  mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - wh) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
     ShowWindow(w.wnd, SW_SHOW);
     SetForegroundWindow(w.wnd);
-    SetFocus(checked(w.res1080) && IsWindowEnabled(w.res1080) ? w.res1080 : w.res720);
+    SetFocus(w.res_combo);
     SetEvent(g_ready);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -1363,17 +1408,26 @@ bool settings_actions(const SettingsHost& host, const std::string& script, std::
         const std::string verb = tok.substr(0, colon), arg = colon == std::string::npos ? "" : tok.substr(colon + 1);
         if (!wnd && verb != "wait") { log += tok + ": the window is closed\n"; ok = false; continue; }
         if (verb == "click" || verb == "state") {
-            int id = arg == "res720" ? IDC_RES720 : arg == "res1080" ? IDC_RES1080 : arg == "glitch" ? IDC_GLITCH
-                   : arg == "run" ? IDC_RUN : arg == "default" ? IDC_DEFAULT : arg == "save" ? IDC_SAVE
-                   : arg == "apply" ? IDC_APPLY : arg == "preview" ? IDC_PREVIEW
-                   : arg == "col_game" ? IDC_COL_GAME : arg == "col_hue" ? IDC_COL_HUE : arg == "col_custom" ? IDC_COL_CUSTOM
-                   : key_index(arg.c_str()) >= 0 ? IDC_FX + key_index(arg.c_str()) : -1;
-            HWND c = id >= 0 ? GetDlgItem(wnd, id) : nullptr;
-            if (!c) { log += tok + ": no such control\n"; ok = false; continue; }
-            if (verb == "click") SendMessageW(c, BM_CLICK, 0, 0);
-            const LRESULT s = SendMessageW(c, BM_GETCHECK, 0, 0);
-            const LONG st = GetWindowLongW(c, GWL_STYLE) & 0xF;
-            if (st == BS_AUTOCHECKBOX || st == BS_AUTORADIOBUTTON) note = s == BST_CHECKED ? " -> checked" : " -> unchecked";
+            const int res_target = arg == "resauto" ? 0 : arg == "res720" ? 720 : arg == "res1080" ? 1080
+                                 : arg == "res1440" ? 1440 : arg == "res2160" ? 2160 : arg == "res2880" ? 2880 : -1;
+            if (res_target >= 0) {
+                if (verb == "click") {
+                    if (!select_res(res_target)) { log += tok + ": resolution unavailable\n"; ok = false; continue; }
+                }
+                note = selected_res() == res_target ? " -> checked" : " -> unchecked";
+            } else {
+                int id = arg == "glitch" ? IDC_GLITCH
+                       : arg == "run" ? IDC_RUN : arg == "default" ? IDC_DEFAULT : arg == "save" ? IDC_SAVE
+                       : arg == "apply" ? IDC_APPLY : arg == "preview" ? IDC_PREVIEW
+                       : arg == "col_game" ? IDC_COL_GAME : arg == "col_hue" ? IDC_COL_HUE : arg == "col_custom" ? IDC_COL_CUSTOM
+                       : key_index(arg.c_str()) >= 0 ? IDC_FX + key_index(arg.c_str()) : -1;
+                HWND c = id >= 0 ? GetDlgItem(wnd, id) : nullptr;
+                if (!c) { log += tok + ": no such control\n"; ok = false; continue; }
+                if (verb == "click") SendMessageW(c, BM_CLICK, 0, 0);
+                const LRESULT s = SendMessageW(c, BM_GETCHECK, 0, 0);
+                const LONG st = GetWindowLongW(c, GWL_STYLE) & 0xF;
+                if (st == BS_AUTOCHECKBOX || st == BS_AUTORADIOBUTTON) note = s == BST_CHECKED ? " -> checked" : " -> unchecked";
+            }
         } else if (verb == "hold") {
             const int v = atoi(arg.c_str());
             SendMessageW(g_w.hold, TBM_SETPOS, TRUE, v);

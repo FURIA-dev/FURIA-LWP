@@ -1375,6 +1375,7 @@ struct TexSlot {
     int kind = 0;   // 1 texture, 2 target, 4 depth
     MTLPixelFormat fmt = MTLPixelFormatInvalid;
     uint32_t w = 0, h = 0, mips = 1;
+    uint32_t rec_w = 0, rec_h = 0;   // original recorded dimensions (for viewport/scissor scaling)
     uint32_t sel[4]{ 3, 0, 1, 2 };
     bool needs_rt = false;
     bool needs_srgb = false;
@@ -1472,6 +1473,7 @@ struct Player::Impl {
     bool drop_depth = true;
     bool twin_clear = true;
     bool dont_care = true;
+    uint32_t scale_w = 0, scale_h = 0;   // optional high-resolution output target (0 = recorded 1:1)
     std::vector<uint32_t> fixed;
     uint32_t blend_draw = 0, blend_sel = 0;
     std::vector<Blend> blend_k;
@@ -1805,6 +1807,7 @@ void Player::twin_clear(bool on) { d_->twin_clear = on; }
 void Player::dont_care_loads(bool on) { d_->dont_care = on; }
 void Player::fixed_geometry(const std::vector<uint32_t>& draws) { d_->fixed = draws; }
 const std::string& Player::overwrite_note() const { return d_->overwrite_note; }
+void Player::set_render_scale(uint32_t out_w, uint32_t out_h) { d_->scale_w = out_w; d_->scale_h = out_h; }
 void Player::blend_choices(uint32_t draw, const std::vector<Blend>& choices)
 {
     d_->blend_draw = draw;
@@ -2599,6 +2602,26 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
         };
 
         // Pass 3: walk the FREC stream, create texture slots, compile Ops into sections!
+        // Optional high-resolution scaling: on 1080.rec (base 1920x1080, non-MSAA), scale full-res
+        // (1920x1080) targets to (scale_w x scale_h) and half-res (960x540 + glitch mip chains)
+        // proportionally while keeping bloom (480x270) and exposure (240x135) at exact game dims.
+        const bool hi_scale = (d_->scale_w >= 1920 && d_->scale_h >= 1080 &&
+                               (d_->scale_w != 1920 || d_->scale_h != 1080) && ms_grid_of.empty());
+        const uint32_t hi_w = (d_->scale_w + 1u) & ~1u;
+        const uint32_t hi_h = (d_->scale_h + 1u) & ~1u;
+        const uint32_t half_w = std::max(2u, hi_w / 2u);
+        const uint32_t half_h = std::max(2u, hi_h / 2u);
+        auto scaled_dims = [&](uint32_t oid, uint32_t w, uint32_t h, bool is_rt_or_chain) -> std::pair<uint32_t, uint32_t> {
+            if (!hi_scale || !is_rt_or_chain) return { w, h };
+            if (auto ma = mip_alias.find(oid); ma != mip_alias.end()) {
+                const uint32_t mip = ma->second.second;
+                return { std::max(1u, half_w >> mip), std::max(1u, half_h >> mip) };
+            }
+            if (w == 1920 && h == 1080) return { hi_w, hi_h };
+            if (w == 960 && h == 540)   return { half_w, half_h };
+            return { w, h };
+        };
+
         d_->seg_ops.assign(segments.size(), {});
         std::vector<Op>* cur_ops = &d_->pre_ops;
         size_t seg_at = 0;
@@ -2645,9 +2668,12 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
                 s.obj_id = w[0];
                 s.kind = 1;
                 s.fmt = fmt;
-                s.w = w[2]; s.h = w[3]; s.mips = w[4] ? w[4] : 1;
+                s.rec_w = w[2]; s.rec_h = w[3];
+                const bool is_chain_tex = tex_is_mip_aliased.count(w[0]) != 0;
+                std::tie(s.w, s.h) = scaled_dims(w[0], w[2], w[3], is_chain_tex);
+                s.mips = w[4] ? w[4] : 1;
                 s.sel[0] = w[8]; s.sel[1] = w[9]; s.sel[2] = w[10]; s.sel[3] = w[11];
-                s.needs_rt = tex_is_mip_aliased.count(w[0]) != 0;
+                s.needs_rt = is_chain_tex;
                 s.needs_srgb = srgb_target.count(w[0]) != 0;
                 s.lazy = !used_outside_opt_seg.count(w[0]);
                 const uint32_t idx = (uint32_t)d_->slots.size();
@@ -2670,7 +2696,9 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
                 s.obj_id = w[0];
                 s.kind = 2;
                 s.fmt = fmt;
-                s.w = w[2]; s.h = w[3]; s.mips = 1;
+                s.rec_w = w[2]; s.rec_h = w[3];
+                std::tie(s.w, s.h) = scaled_dims(w[0], w[2], w[3], true);
+                s.mips = 1;
                 s.needs_rt = true;
                 s.needs_srgb = srgb_target.count(w[0]) != 0;
                 s.lazy = !used_outside_opt_seg.count(w[0]);
@@ -2686,7 +2714,7 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
                 d_->obj_to_slot[w[0]] = idx;
                 // Check if this target will be mip-aliased later (note: REC_TEXTURE_CREATE for tex may appear later!)
                 if (!mip_alias.count(w[0]) || s.has_ms) {
-                    if (w[4]) {
+                    if (w[4] && s.w == w[2] && s.h == w[3]) {
                         upload_tex(d_->slots[idx], 0, 0, 0, w[2], w[3], p + 24, w[4]);
                     } else if (!s.lazy) {
                         d_->ensure_slot_allocated(idx);
@@ -2731,6 +2759,8 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
                 s.fmt = d_->slots[src_slot].fmt;
                 s.w = d_->slots[src_slot].w;
                 s.h = d_->slots[src_slot].h;
+                s.rec_w = d_->slots[src_slot].rec_w;
+                s.rec_h = d_->slots[src_slot].rec_h;
                 s.mips = 1;
                 s.needs_rt = true;   // allow zero-copy ping-pong swap with src_slot if proven safe!
                 s.lazy = !used_outside_opt_seg.count(w[0]);
@@ -2781,8 +2811,8 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
                 cop.src_slot = src_slot;
                 cop.dst_slot = dst_slot;
                 cop.dst_mip = w[1];
-                cop.copy_w = w[3];
-                cop.copy_h = w[4];
+                cop.copy_w = d_->slots[src_slot].w;
+                cop.copy_h = d_->slots[src_slot].h;
                 cur_ops->push_back(cop);
                 d_->written_objs.push_back(w[0]);
                 break;
@@ -2890,6 +2920,17 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
 
                 float vpx = st.vp[0], vpy = st.vp[1], vpw = st.vp[2], vph = st.vp[3];
                 uint32_t scx = st.sc[0], scy = st.sc[1], scw = st.sc[2], sch = st.sc[3];
+                const TexSlot& t0 = d_->slots[t0_slot];
+                if (t0.rec_w > 0 && t0.rec_h > 0 && (t0.w != t0.rec_w || t0.h != t0.rec_h)) {
+                    const double rx = (double)t0.w / (double)t0.rec_w;
+                    const double ry = (double)t0.h / (double)t0.rec_h;
+                    vpx = (float)(vpx * rx); vpy = (float)(vpy * ry);
+                    vpw = (float)(vpw * rx); vph = (float)(vph * ry);
+                    scx = (uint32_t)std::lround(scx * rx);
+                    scy = (uint32_t)std::lround(scy * ry);
+                    scw = (uint32_t)std::lround(scw * rx);
+                    sch = (uint32_t)std::lround(sch * ry);
+                }
                 if (use_ms) {
                     if (vpw > 0.0f && vph > 0.0f) {
                         vpx /= (float)sx; vpy /= (float)sy; vpw /= (float)sx; vph /= (float)sy;

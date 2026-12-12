@@ -103,6 +103,12 @@ public:
     void fixed_geometry(const std::vector<uint32_t>& draws);
     const std::string& overwrite_note() const;
 
+    // Optional high-resolution render scaling (call before prepare() on 1080.rec).
+    // Scales full-res (1920x1080) targets to (out_w x out_h) and half-res targets
+    // proportionally while keeping quarter-res bloom (480x270) and exposure (240x135)
+    // exact. Passing (0, 0) keeps recorded dimensions bit-identical.
+    void set_render_scale(uint32_t out_w, uint32_t out_h);
+
     void blend_choices(uint32_t draw, const std::vector<Blend>& choices);
     void select_blend(uint32_t k);
     uint32_t blend_choice() const;

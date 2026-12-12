@@ -237,6 +237,22 @@ int get_int(const IniMap& ini, const char* sec, const char* key, int def)
     return v && !v->empty() ? atoi(v->c_str()) : def;
 }
 
+int parse_resolution_val(const IniMap& ini, int def)
+{
+    const std::string* v = get_val(ini, "display", "resolution");
+    if (!v || v->empty()) return def;
+    const std::string lc = lower(*v);
+    if (lc == "auto" || lc == "native" || lc == "0") return 0;
+    if (lc == "4k") return 2160;
+    if (lc == "5k") return 2880;
+    const int n = atoi(lc.c_str());
+    if (n <= 0) return 0;
+    if (n <= 720) return 720;
+    if (n >= 2880) return 2880;
+    if (n < 1080) return 1080;
+    return n;
+}
+
 float get_seconds(const IniMap& ini, const char* key)
 {
     const std::string* v = get_val(ini, "models", key);
@@ -298,7 +314,7 @@ bool macos_settings_load(const std::string& path, MacSettings& s)
     IniMap ini;
     if (!read_ini(path, ini)) return false;
     s.fps = 60;
-    s.res = get_int(ini, "display", "resolution", 720) == 1080 ? 1080 : 720;
+    s.res = parse_resolution_val(ini, 0);
     s.fx.load_ini(path);
     s.glitch = s.fx.glitch;
     s.pause_fullscreen = get_int(ini, "pause", "fullscreen", 1) != 0;
@@ -333,7 +349,7 @@ bool macos_settings_save(const std::string& path, const MacSettings& s)
     OrderedIni ini;
     ini.load(path);   // keep unknown sections/keys (e.g. [android])
     ini.set("display", "fps", "60");
-    ini.set("display", "resolution", s.res == 1080 ? "1080" : "720");
+    ini.set("display", "resolution", s.res <= 0 ? "auto" : std::to_string(s.res));
     ini.set("display", "glitch", s.glitch ? "1" : "0");
     ini.set("pause", "fullscreen", s.pause_fullscreen ? "1" : "0");
     ini.set("pause", "covered", s.pause_covered ? "1" : "0");
@@ -370,7 +386,7 @@ MacPerfPreset macos_detect_perf_preset(const MacSettings& s)
     const FuryEffects& f = s.fx;
     if (s.glitch && f.trail && f.glow && f.band && f.scanlines && f.bloom && f.exposure && f.start_effect)
         return kMacPerfFull;
-    if (s.res == 720 && s.glitch && f.trail && f.glow && !f.band && f.scanlines && !f.bloom)
+    if ((s.res == 720 || s.res == 1080) && s.glitch && f.trail && f.glow && !f.band && f.scanlines && !f.bloom)
         return kMacPerfBalanced;
     if (s.res == 720 && !s.glitch && f.trail && !f.glow && !f.band && !f.scanlines && !f.bloom)
         return kMacPerfMinimal;
@@ -390,7 +406,7 @@ void macos_apply_perf_preset(MacSettings& s, MacPerfPreset preset)
         s.fx.exposure = true;
         s.fx.start_effect = true;
     } else if (preset == kMacPerfBalanced) {
-        s.res = 720;
+        s.res = 1080;
         s.glitch = true;
         s.fx.glitch = true;
         s.fx.trail = true;
@@ -422,9 +438,12 @@ std::string MacSettings::summary() const
     std::string m;
     for (const std::wstring& e : models) m += (m.empty() ? "" : ",") + fury_utf8(e);
     char b[512];
+    char rbuf[32];
+    if (res <= 0) snprintf(rbuf, sizeof rbuf, "auto");
+    else snprintf(rbuf, sizeof rbuf, "%dp", res);
     snprintf(b, sizeof b,
-             "res=%dp glitch=%d music=%s resp=%g hold=%gs morph_wait=%gs colours=%s pause_fs=%d pause_cov=%d all_displays=%d",
-             res, (int)glitch,
+             "res=%s glitch=%d music=%s resp=%g hold=%gs morph_wait=%gs colours=%s pause_fs=%d pause_cov=%d all_displays=%d",
+             rbuf, (int)glitch,
              music == kMacMusicMenu ? "menu" : music == kMacMusicPc ? "mac" : music == kMacMusicNone ? "none" : "default",
              (double)pc_response, (double)hold, (double)morph_wait, fx.colours.spec().c_str(),
              (int)pause_fullscreen, (int)pause_covered, (int)all_displays);

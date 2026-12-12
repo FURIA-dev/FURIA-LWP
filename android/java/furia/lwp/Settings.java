@@ -41,7 +41,7 @@ final class Settings {
     // section -> key -> value (lower-case names; first occurrence wins, as GetPrivateProfileString)
     private final LinkedHashMap<String, LinkedHashMap<String, String>> ini = new LinkedHashMap<>();
 
-    int res = 720;                       // [display] resolution
+    int res = 720;                       // [display] resolution: 0 (auto), 720, 1080, 1440, 2160
     boolean glitch = true;               // [display] glitch
     final boolean[] fx = new boolean[FX_KEYS.length];   // [effects]
     int music = MUSIC_MENU;              // [music] source: menu, pc (the phone's output), none
@@ -146,7 +146,20 @@ final class Settings {
     }
 
     private void parse() {
-        res = leadingInt(get("display", "resolution"), 720) == 1080 ? 1080 : 720;
+        String rv = get("display", "resolution");
+        if (rv != null) {
+            String rl = rv.trim().toLowerCase(Locale.ROOT);
+            if ("auto".equals(rl) || "native".equals(rl) || "0".equals(rl)) res = 0;
+            else if ("4k".equals(rl)) res = 2160;
+            else {
+                int n = leadingInt(rl, 720);
+                if (n <= 0) res = 0;
+                else if (n <= 720) res = 720;
+                else if (n <= 1080) res = 1080;
+                else if (n <= 1440) res = 1440;
+                else res = 2160;
+            }
+        }
         glitch = leadingInt(get("display", "glitch"), 1) != 0;
         for (int i = 0; i < FX_KEYS.length; i++) fx[i] = leadingInt(get("effects", FX_KEYS[i]), 1) != 0;
         String src = get("music", "source");
@@ -249,7 +262,7 @@ final class Settings {
     boolean save(File f) {
         LinkedHashMap<String, String> d = section("display");
         if (!d.containsKey("fps")) d.put("fps", "60");
-        d.put("resolution", res == 1080 ? "1080" : "720");
+        d.put("resolution", res <= 0 ? "auto" : Integer.toString(res));
         d.put("glitch", glitch ? "1" : "0");
         LinkedHashMap<String, String> m = section("music");
         m.put("source", music == MUSIC_PC ? "pc" : music == MUSIC_NONE ? "none" : "menu");

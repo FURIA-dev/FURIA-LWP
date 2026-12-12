@@ -55,10 +55,17 @@ and `src/fury_models.*` unmodified:
   depth attachment, swaps ping-pong targets zero-copy (`SwapSlots`), aliases
   glitch-chain `COPY_TARGET` levels as zero-copy mip-slice texture views, and
   lazily allocates / auto-reclaims optional glitch & start-effect targets.
+- **Resolution scaling & Auto-match display:** renders natively at your display's
+  backing pixel resolution (`Auto`, up to `5K` on Apple Silicon / discrete GPUs,
+  `1440p` on medium-tier GPUs, `1080p` on low-tier GPUs) or any explicit preset
+  (`720p` 2× MSAA, `1080p`, `1440p`, `4K`, `5K`). Full-res targets scale to the
+  output resolution and half-res/glitch mip pyramids to half resolution while bloom
+  (`480×270`) and exposure (`240×135`) stay exact. Automatically rescales if
+  displays are connected or disconnected.
 - **Aspect-capped `CAMetalLayer` drawables:** caps drawable size to the active
-  simulation resolution (`1280×720` or `1920×1080`, preserving display aspect
-  ratio) so macOS's Display Coprocessor scales to 4K/5K displays in hardware
-  instead of allocating multi-hundred-MB 5K IOSurfaces.
+  render resolution (preserving display aspect ratio) so macOS's Display
+  Coprocessor scales any overflow cleanly in hardware without over-allocating
+  oversized IOSurfaces.
 - **Idle memory release:** marks GPU render targets `MTLPurgeableStateEmpty` and
   releases them after 10 s paused/covered.
 
@@ -70,8 +77,9 @@ Open `build/macos/FURIA-LWP.app` (or copy it to `/Applications`).
   at `kCGDesktopWindowLevel + 1` (above macOS's wallpaper, below desktop icons,
   Dock, and application windows), across all Spaces and displays.
 - Click the menu bar icon for quick pause toggles (fullscreen, desktop covered,
-  Low Power Mode), music source selection, **Open at login**, **Performance**
-  presets, **Settings...**, and **Quit**.
+  Low Power Mode), music source selection, **Resolution** (`Auto`, `720p`, `1080p`,
+  `1440p`, `4K`, `5K`), **Open at login**, **Performance** presets, **Settings...**,
+  and **Quit**.
 - **GPU detection & performance presets:** detects the Mac's GPU tier (Apple
   Silicon / discrete GPU vs Intel integrated) and exposes **Full (1:1 game)**,
   **Balanced (lighter GPU)**, and **Minimal (lowest GPU)** presets mapped onto
@@ -81,7 +89,7 @@ Open `build/macos/FURIA-LWP.app` (or copy it to `/Applications`).
   - `--settings` — open the Settings window at launch.
   - `--window` — run the backdrop in a normal resizable window.
   - `--preview <file.points2>` — preview a single `.points2` model (letterboxed 16:9).
-  - `--shot <out.png> [--frames N] [--res 720|1080] [--model <file.points2>]` —
+  - `--shot <out.png> [--frames N] [--res auto|720|1080|1440|4k|5k] [--model <file.points2>]` —
     render `N` frames offscreen to a PNG and exit.
 
 ## Settings and models
@@ -114,9 +122,16 @@ Open `build/macos/FURIA-LWP.app` (or copy it to `/Applications`).
 ## How it maps to the shared core
 
 - `src/player.h`: a 4-line `#ifdef FURIA_METAL_BACKEND` include guard routes
-  macOS builds to `macos/furia_metal_player.h`.
+  macOS builds to `macos/furia_metal_player.h`; `Player::set_render_scale()`
+  exposes matching 1440p/4K/5K scaling on both Vulkan and Metal.
 - `src/music.cpp`: wraps Windows WASAPI `LoopbackBands` in `#ifdef _WIN32` so
   macOS compiles `FuryAnalyser` and `FuryPcMusic` directly without duplication.
-- `src/vk.h`, `src/vk.cpp`, `src/player.cpp`, `src/fury_scene.*`, `src/fury_logic.*`,
-  `src/fury_clouds.*`, `src/fury_models.*` are completely untouched — Windows and
-  Android builds are bit-identical.
+- `src/player.cpp`, `src/expo_compute_spv.h`, `tools/optimize_spv.py`, and
+  `data/{720,1080}.spv`: apply the same backend and shader optimizations
+  (minimal varyings, flat white-sprite particle fast path, identity sRGB
+  collapse, optimal image layouts, `LOAD_OP_CLEAR` folding, zero-copy mip-slice
+  aliasing, single-pass compute exposure ladder, and high-res scaling) to the
+  shared Windows PC and Android Vulkan builds.
+- `src/fury_scene.*`, `src/fury_logic.*`, `src/fury_clouds.*`, and
+  `src/fury_models.*` remain completely shared and unmodified across all three
+  platforms.

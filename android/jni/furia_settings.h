@@ -15,7 +15,7 @@
 enum { kAndroidMusicMenu = 0, kAndroidMusicPc = 1, kAndroidMusicNone = 2 };   // [music] source: menu, pc, none (Windows' kMusicMenu, kMusicPc, kMusicNone)
 
 struct AndroidSettings {
-    int res = 720;               // [display] resolution: 720 or 1080
+    int res = 720;               // [display] resolution: 0 = Auto (match screen), or 720, 1080, 1440, 2160
     bool glitch = true;          // [display] glitch (FuryScene::show_fx)
     FuryEffects fx;              // [effects], [colours] (FuryEffects::load_ini); fx.glitch = glitch
     int music = -1;              // [music] source: kAndroidMusicMenu, kAndroidMusicPc, kAndroidMusicNone; -1 none given (menu if the table is there)

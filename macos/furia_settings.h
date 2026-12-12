@@ -16,7 +16,7 @@ enum { kMacMusicMenu = 0, kMacMusicPc = 1, kMacMusicNone = 2 };
 
 struct MacSettings {
     int fps = 60;
-    int res = 720;                   // [display] resolution: 720 or 1080
+    int res = 0;                     // [display] resolution: 0=Auto (match display), 720, 1080, 1440, 2160 (4K), 2880 (5K)
     bool glitch = true;              // [display] glitch
     FuryEffects fx;                  // [effects], [colours]; fx.glitch mirrors glitch
     bool pause_fullscreen = true;    // [pause] fullscreen

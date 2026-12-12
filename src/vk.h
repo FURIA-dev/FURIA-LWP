@@ -7,9 +7,11 @@
 #ifdef __ANDROID__
 #define VK_USE_PLATFORM_ANDROID_KHR
 #define VK_SURFACE_CREATE(X) X(vkCreateAndroidSurfaceKHR)
-#else
+#elif defined(_WIN32)
 #define VK_USE_PLATFORM_WIN32_KHR
 #define VK_SURFACE_CREATE(X) X(vkCreateWin32SurfaceKHR)
+#else
+#define VK_SURFACE_CREATE(X)
 #endif
 #include <vulkan/vulkan.h>
 
@@ -36,7 +38,7 @@
     X(vkMapMemory) X(vkUnmapMemory) X(vkCreateSampler) X(vkDestroySampler) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) \
     X(vkDestroyDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
-    X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool) \
+    X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) \
     X(vkUpdateDescriptorSets) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyImage) \
@@ -44,7 +46,7 @@
     X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport) X(vkCmdSetScissor) \
     X(vkCmdSetStencilReference) X(vkCmdSetBlendConstants) X(vkCmdSetDepthBounds) \
-    X(vkCmdSetDepthBias) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdBlitImage) \
+    X(vkCmdSetDepthBias) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDispatch) X(vkCmdBlitImage) \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) \
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR)
 

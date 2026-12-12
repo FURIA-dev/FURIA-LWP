@@ -12,7 +12,7 @@
 //   --settings                    open Settings window at launch
 //   --preview <file.points2>      preview a single model in a resizable window
 //   --window                      run the backdrop in a normal resizable window
-//   --shot <out.png> [--frames N] [--res 720|1080] [--model <file.points2>]
+//   --shot <out.png> [--frames N] [--res auto|720|1080|1440|2160|2880] [--model <file.points2>]
 //                                 render N frames offscreen to a PNG and exit
 //   --help                        print usage and exit
 #import <Cocoa/Cocoa.h>
@@ -141,7 +141,7 @@ void print_usage()
             "  --preview <file.points2>   Preview a single .points2 model in a window\n"
             "  --shot <out.png>           Render offscreen to a PNG and exit\n"
             "    --frames <N>             Frames to step before screenshot (default 90)\n"
-            "    --res <720|1080>         Resolution override for --shot\n"
+            "    --res <auto|720|1080|1440|2160|2880>  Resolution override for --shot\n"
             "    --model <file.points2>   Single model override for --shot\n"
             "  --help                     Show this message\n");
 }
@@ -260,6 +260,12 @@ void print_usage()
 @property (nonatomic, strong) NSMenuItem* miMusicMac;
 @property (nonatomic, strong) NSMenuItem* miMusicNone;
 @property (nonatomic, strong) NSMenuItem* miOpenAtLogin;
+@property (nonatomic, strong) NSMenuItem* miResAuto;
+@property (nonatomic, strong) NSMenuItem* miRes720;
+@property (nonatomic, strong) NSMenuItem* miRes1080;
+@property (nonatomic, strong) NSMenuItem* miRes1440;
+@property (nonatomic, strong) NSMenuItem* miRes2160;
+@property (nonatomic, strong) NSMenuItem* miRes2880;
 @property (nonatomic, strong) NSMenuItem* miPerfFull;
 @property (nonatomic, strong) NSMenuItem* miPerfBalanced;
 @property (nonatomic, strong) NSMenuItem* miPerfMinimal;
@@ -515,6 +521,31 @@ void print_usage()
     self.miOpenAtLogin.target = self;
     [menu addItem:self.miOpenAtLogin];
 
+    NSMenuItem* miRes = [[NSMenuItem alloc] initWithTitle:@"Resolution" action:nil keyEquivalent:@""];
+    NSMenu* resMenu = [[NSMenu alloc] initWithTitle:@"Resolution"];
+    resMenu.autoenablesItems = NO;
+    auto makeResItem = ^(NSString* title, NSInteger tag) {
+        NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title action:@selector(onSelectResolution:) keyEquivalent:@""];
+        mi.target = self;
+        mi.tag = tag;
+        return mi;
+    };
+    self.miResAuto = makeResItem(@"Auto (Match display)", 0);
+    self.miRes720 = makeResItem(@"720p (1280×720, 2× MSAA)", 720);
+    self.miRes1080 = makeResItem(@"1080p (1920×1080)", 1080);
+    self.miRes1440 = makeResItem(@"1440p (2560×1440)", 1440);
+    self.miRes2160 = makeResItem(@"4K (3840×2160)", 2160);
+    self.miRes2880 = makeResItem(@"5K (5120×2880)", 2880);
+    [resMenu addItem:self.miResAuto];
+    [resMenu addItem:[NSMenuItem separatorItem]];
+    [resMenu addItem:self.miRes720];
+    [resMenu addItem:self.miRes1080];
+    [resMenu addItem:self.miRes1440];
+    [resMenu addItem:self.miRes2160];
+    [resMenu addItem:self.miRes2880];
+    miRes.submenu = resMenu;
+    [menu addItem:miRes];
+
     NSMenuItem* miPerf = [[NSMenuItem alloc] initWithTitle:@"Performance" action:nil keyEquivalent:@""];
     NSMenu* perfMenu = [[NSMenu alloc] initWithTitle:@"Performance"];
     self.miPerfFull = [[NSMenuItem alloc] initWithTitle:@"Full (1:1 game)" action:@selector(onSelectPerfFull:) keyEquivalent:@""];
@@ -561,6 +592,19 @@ void print_usage()
     self.miMusicMac.state = (settings_.music == kMacMusicPc) ? NSControlStateValueOn : NSControlStateValueOff;
     self.miMusicNone.state = (settings_.music == kMacMusicNone) ? NSControlStateValueOn : NSControlStateValueOff;
     self.miOpenAtLogin.state = macos_login_item_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    if (ri.auto_w > 0 && ri.auto_h > 0) {
+        self.miResAuto.title = [NSString stringWithFormat:@"Auto (Match display — %ux%u)", ri.auto_w, ri.auto_h];
+    }
+    self.miResAuto.state = (settings_.res <= 0) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.miRes720.state = (settings_.res == 720) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.miRes1080.enabled = ri.has_1080;
+    self.miRes1080.state = (settings_.res == 1080) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.miRes1440.enabled = ri.has_1080;
+    self.miRes1440.state = (settings_.res == 1440) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.miRes2160.enabled = ri.has_1080;
+    self.miRes2160.state = (settings_.res == 2160) ? NSControlStateValueOn : NSControlStateValueOff;
+    self.miRes2880.enabled = ri.has_1080;
+    self.miRes2880.state = (settings_.res == 2880) ? NSControlStateValueOn : NSControlStateValueOff;
     const MacPerfPreset preset = macos_detect_perf_preset(settings_);
     self.miPerfFull.state = (preset == kMacPerfFull) ? NSControlStateValueOn : NSControlStateValueOff;
     self.miPerfBalanced.state = (preset == kMacPerfBalanced) ? NSControlStateValueOn : NSControlStateValueOff;
@@ -609,6 +653,13 @@ void print_usage()
     (void)sender;
     macos_set_login_item(!macos_login_item_enabled());
     [self syncMenuCheckmarks];
+    macos_settings_refresh_from_host();
+}
+
+- (void)onSelectResolution:(NSMenuItem*)sender {
+    MacSettings next = settings_;
+    next.res = (int)sender.tag;
+    [self commitSettings:next reloadModels:NO];
     macos_settings_refresh_from_host();
 }
 
@@ -729,6 +780,8 @@ void print_usage()
     std::vector<MacSurfaceSpec> specs;
     [self createDesktopWindows:&specs];
     renderer_->set_surfaces(specs);
+    [self syncMenuCheckmarks];
+    macos_settings_refresh_from_host();
 }
 
 - (void)onPowerStateChanged:(NSNotification*)note { (void)note; [self updateSystemPaused]; }
@@ -823,7 +876,7 @@ int main(int argc, char* argv[])
         std::wstring previewFile;
         std::string shotPath;
         int shotFrames = 90;
-        int shotRes = 0;
+        int shotRes = -1;
         std::wstring shotModel;
 
         for (int i = 1; i < argc; i++) {
@@ -842,7 +895,11 @@ int main(int argc, char* argv[])
             } else if (!strcmp(a, "--frames") && i + 1 < argc) {
                 shotFrames = atoi(argv[++i]);
             } else if (!strcmp(a, "--res") && i + 1 < argc) {
-                shotRes = atoi(argv[++i]);
+                const char* rv = argv[++i];
+                if (!strcasecmp(rv, "auto") || !strcasecmp(rv, "native")) shotRes = 0;
+                else if (!strcasecmp(rv, "4k")) shotRes = 2160;
+                else if (!strcasecmp(rv, "5k")) shotRes = 2880;
+                else shotRes = atoi(rv);
             } else if (!strcmp(a, "--model") && i + 1 < argc) {
                 shotModel = fury_wide(argv[++i]);
             }
@@ -852,13 +909,14 @@ int main(int argc, char* argv[])
         if (!shotPath.empty()) {
             MacSettings s;
             macos_settings_load(macos_settings_path(), s);
-            if (shotRes == 720 || shotRes == 1080) s.res = shotRes;
+            if (shotRes >= 0) s.res = shotRes;
             std::string err;
             if (!MacRenderer::render_screenshot(s, shotModel, shotPath, shotFrames, err)) {
                 fprintf(stderr, "furia-lwp --shot failed: %s\n", err.c_str());
                 return 1;
             }
-            fprintf(stderr, "furia-lwp: wrote %s (%d frames, %dp)\n", shotPath.c_str(), shotFrames, s.res);
+            fprintf(stderr, "furia-lwp: wrote %s (%d frames, %s)\n", shotPath.c_str(), shotFrames,
+                    s.res <= 0 ? "auto" : (std::to_string(s.res) + "p").c_str());
             return 0;
         }
 

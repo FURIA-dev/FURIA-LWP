@@ -250,6 +250,8 @@ struct Renderer {
     // The settings as applied, and what play() keeps on Windows for its rebuild:
     AndroidSettings set;
     std::string rec, spv;                    // the record playing (720p or 1080p)
+    uint32_t render_w = 1280, render_h = 720;
+    bool use_1080 = false, has_1080 = true;
     int kind = 0;
     uint32_t seed = 0;
     std::vector<std::wstring> model_files;   // the set loaded
@@ -602,9 +604,37 @@ static FuryEffects effects_of(const Renderer& r, const AndroidSettings& s)
     return fx;
 }
 
+static void resolve_android_resolution(int setting_res, int win_w, int win_h, bool has_1080,
+                                       uint32_t& out_w, uint32_t& out_h, bool& use_1080)
+{
+    auto round4 = [](uint32_t x) { return (x + 3u) & ~3u; };
+    if (!has_1080 || setting_res == 720) {
+        use_1080 = false; out_w = 1280; out_h = 720; return;
+    }
+    if (setting_res > 0) {
+        uint32_t h = (uint32_t)setting_res;
+        if (h < 1080u) h = 1080u;
+        if (h > 2160u) h = 2160u;
+        h = round4(h);
+        out_h = h;
+        out_w = round4((h * 16u + 4u) / 9u);
+        use_1080 = true;
+        return;
+    }
+    // Auto: match screen short edge up to 1440p (capped for mobile battery/thermals).
+    const uint32_t short_edge = (win_w > 0 && win_h > 0) ? (uint32_t)std::min(win_w, win_h) : 1080u;
+    if (short_edge <= 900u) {
+        use_1080 = false; out_w = 1280; out_h = 720;
+    } else if (short_edge <= 1200u) {
+        use_1080 = true; out_w = 1920; out_h = 1080;
+    } else {
+        use_1080 = true; out_w = 2560; out_h = 1440;
+    }
+}
+
 // The renderer as far as it can go: data, Vulkan, then the record and the models.
 // False while it cannot play (no models, or an error: logged once per try).
-static bool renderer_ready(Renderer& r)
+static bool renderer_ready(Renderer& r, int win_w, int win_h)
 {
     if (r.playing) return true;
     std::string err;
@@ -638,12 +668,18 @@ static bool renderer_ready(Renderer& r)
     g_settings_dirty = false;   // read now: a change from here on is applied after
     r.set = read_settings(r);
     // The record: the resolution's (wallpaper_main.cpp find_record: 720p if 1080p's is missing).
+    uint32_t rw = 1280, rh = 720;
+    bool want_1080 = false;
+    resolve_android_resolution(r.set.res, win_w, win_h, r.has_1080, rw, rh, want_1080);
     r.rec = r.data.rec;
     r.spv = r.cfg.spv.empty() ? r.data.spv : g_files + "/" + r.cfg.spv;
-    if (r.set.res == 1080) {
+    if (want_1080) {
         if (data_1080(r.data, err)) { r.rec = r.data.rec1080; r.spv = r.data.spv1080; }
-        else { LOGE("data: %s: 720p plays", err.c_str()); err.clear(); }
+        else { LOGE("data: %s: 720p plays", err.c_str()); err.clear(); r.has_1080 = false; want_1080 = false; rw = 1280; rh = 720; }
     } else if (!r.cfg.spv.empty()) LOGI("record: SPIR-V from %s (switch spv)", r.spv.c_str());
+    r.render_w = rw;
+    r.render_h = rh;
+    r.use_1080 = want_1080;
     ModelSet models = model_set(r.set.models);
     if (models.files.empty()) {
         LOGI("models: none in %s: the surface stays black until models come", g_models.c_str());
@@ -661,6 +697,7 @@ static bool renderer_ready(Renderer& r)
     player->twin_clear(r.cfg.twin_clear);
     player->dont_care_loads(r.cfg.dont_care);
     bool ok = player->load(r.rec, r.spv, err, kLiveRing);
+    if (ok && want_1080 && (rw != 1920 || rh != 1080)) player->set_render_scale(rw, rh);
     if (ok) LOGI("record: %s, %u draws, read in %.1f ms", r.rec.c_str(), player->draws(), ms_since(t0));
     if (ok) premake(r, *player);
     ok = ok && load_set(*player, *scene, models, err);
@@ -729,6 +766,7 @@ static bool rebuild(Renderer& r, const FuryEffects& fx, ModelSet& want, std::str
     np->twin_clear(r.cfg.twin_clear);
     np->dont_care_loads(r.cfg.dont_care);
     if (!np->load(r.rec, r.spv, why, kLiveRing)) return false;
+    if (r.use_1080 && (r.render_w != 1920 || r.render_h != 1080)) np->set_render_scale(r.render_w, r.render_h);
     premake(r, *np);
     if (!load_set(*np, *ns, want, why) || !ns->prepare(*np, np->draws() > FuryScene::kBaseDraws, why))
         return false;
@@ -756,14 +794,16 @@ static bool rebuild(Renderer& r, const FuryEffects& fx, ModelSet& want, std::str
 // (FuryScene::update_effects), a shape key or a new model set by rebuild, the
 // hold and the morph wait in place; another resolution: the record prepared anew
 // (play() ends and the caller plays the other record), in this same frame.
-static void apply_settings(Renderer& r)
+static void apply_settings(Renderer& r, int win_w, int win_h)
 {
     const auto t0 = Clock::now();
     const AndroidSettings s = read_settings(r);
-    const int res = s.res == 1080 ? 1080 : 720;
-    if (res != r.scene->height() && (res == 720 || r.rec != r.data.rec1080)) {
+    uint32_t rw = 1280, rh = 720;
+    bool want_1080 = false;
+    resolve_android_resolution(s.res, win_w, win_h, r.has_1080, rw, rh, want_1080);
+    if (rw != r.render_w || rh != r.render_h || want_1080 != r.use_1080) {
         renderer_unprepare(r);
-        LOGI("settings: resolution %dp: the record prepared anew", res);
+        LOGI("settings: resolution %ux%u: the record prepared anew", rw, rh);
         return;
     }
     ModelSet want = model_set(s.models);
@@ -957,7 +997,7 @@ static bool make_pass(Gpu& g, Present& p, const Image& out)
     VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     ai.descriptorPool = p.dpool; ai.descriptorSetCount = 1; ai.pSetLayouts = &p.dsl;
     if (vkAllocateDescriptorSets(g.device, &ai, &p.set) != VK_SUCCESS) return false;
-    VkDescriptorImageInfo ii{ p.sampler, out.view, VK_IMAGE_LAYOUT_GENERAL };   // the player leaves its targets in GENERAL
+    VkDescriptorImageInfo ii{ p.sampler, out.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };   // the player leaves its targets in SHADER_READ_ONLY_OPTIMAL
     VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     w.dstSet = p.set; w.dstBinding = 0; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     w.pImageInfo = &ii;
@@ -1076,11 +1116,16 @@ static bool make_chain(Renderer& r, Engine& e, const Image* out)
         b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         b.image = p.images[i];
         b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };   // the frame's last draw, then the pass reading it
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1, &mb, 0, nullptr, 1, &b);
+        b.srcAccessMask = 0; b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        if (out) {
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };   // the frame's last draw, then the pass sampling it
+            mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
         VkRenderingAttachmentInfo ca{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
         ca.imageView = p.views[i]; ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         ca.loadOp = out ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;   // the triangle covers every pixel
@@ -1134,7 +1179,9 @@ static FrameResult frame(Engine& e, bool resized)
         if (g_renderer_released) g_rebuild_t0 = Clock::now();
     }
     Renderer& r = *g_r;
-    bool playing = renderer_ready(r);
+    const int win_w = e.win ? ANativeWindow_getWidth(e.win) : e.width;
+    const int win_h = e.win ? ANativeWindow_getHeight(e.win) : e.height;
+    bool playing = renderer_ready(r, win_w, win_h);
     if (playing && g_renderer_released) {
         g_renderer_released = false;
         LOGI("memory: renderer rebuilt in %.1f ms", ms_since(g_rebuild_t0));
@@ -1143,8 +1190,8 @@ static FrameResult frame(Engine& e, bool resized)
     Gpu& g = r.g;
     if (playing && g_settings_dirty.exchange(false)) {   // the settings screen wrote settings.ini
         vkWaitForFences(g.device, 1, &r.fence, VK_TRUE, UINT64_MAX);
-        apply_settings(r);
-        playing = renderer_ready(r);
+        apply_settings(r, win_w, win_h);
+        playing = renderer_ready(r, win_w, win_h);
     }
     Present& p = e.p;
     if (!p.surface) {

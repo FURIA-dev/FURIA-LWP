@@ -82,7 +82,7 @@
 
 struct Settings {
     int fps = 60;
-    int res = 720;           // 720 or 1080: which record plays
+    int res = 0;             // 0 = Auto (match monitor), or 720, 1080, 1440, 2160, 2880
     bool glitch = true;      // draw the sub-effect (FuryScene::show_fx); the game's: on (the user, 11-27)
     // [effects]: the effect toggles (fury_scene.h FuryEffects; all on, the
     // game's, by default). The settings window changes them live; a change
@@ -243,6 +243,27 @@ static void save_models_ini(const std::wstring& p, const std::vector<std::wstrin
     WritePrivateProfileStringW(L"models", L"morph_wait_seconds", h, p.c_str());
 }
 
+static int parse_win_res(const wchar_t* raw)
+{
+    std::wstring s = raw ? raw : L"";
+    size_t a = 0;
+    while (a < s.size() && (s[a] == L' ' || s[a] == L'\t')) a++;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) b--;
+    s = s.substr(a, b - a);
+    for (wchar_t& c : s) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+    if (s.empty() || s == L"auto" || s == L"native" || s == L"0") return 0;
+    if (s == L"4k") return 2160;
+    if (s == L"5k") return 2880;
+    const int v = _wtoi(s.c_str());
+    if (v <= 0) return 0;
+    if (v <= 720) return 720;
+    if (v <= 1080) return 1080;
+    if (v <= 1440) return 1440;
+    if (v <= 2160) return 2160;
+    return 2880;
+}
+
 static Settings load_settings()
 {
     const std::wstring p = settings_path();
@@ -250,7 +271,11 @@ static Settings load_settings()
     // 60 only (the user, 11-26): the game's 30 fps mode is another post chain
     // (docs/background_logic.md), not this one at half rate. A saved 30 is ignored.
     s.fps = 60;
-    s.res = GetPrivateProfileIntW(L"display", L"resolution", 720, p.c_str()) == 1080 ? 1080 : 720;
+    {
+        wchar_t rb[32] = {};
+        GetPrivateProfileStringW(L"display", L"resolution", L"auto", rb, 32, p.c_str());
+        s.res = parse_win_res(rb);
+    }
     s.glitch = GetPrivateProfileIntW(L"display", L"glitch", 1, p.c_str()) != 0;
     for (int i = 0; FuryEffects::kKeys[i]; i++) {
         const std::string k = FuryEffects::kKeys[i];
@@ -298,7 +323,10 @@ static void save_settings(const Settings& s)
     const std::wstring p = settings_path();
     CreateDirectoryW(p.substr(0, p.find_last_of(L"\\/")).c_str(), nullptr);
     WritePrivateProfileStringW(L"display", L"fps", s.fps == 30 ? L"30" : L"60", p.c_str());
-    WritePrivateProfileStringW(L"display", L"resolution", s.res == 1080 ? L"1080" : L"720", p.c_str());
+    {
+        const std::wstring r = s.res <= 0 ? L"auto" : std::to_wstring(s.res);
+        WritePrivateProfileStringW(L"display", L"resolution", r.c_str(), p.c_str());
+    }
     WritePrivateProfileStringW(L"display", L"glitch", s.glitch ? L"1" : L"0", p.c_str());
     WritePrivateProfileStringW(L"pause", L"fullscreen", s.pause_fullscreen ? L"1" : L"0", p.c_str());
     WritePrivateProfileStringW(L"pause", L"covered", s.pause_covered ? L"1" : L"0", p.c_str());
@@ -599,7 +627,46 @@ static bool g_has_fx = false;     // the record playing is a spliced one (FurySc
 static FuryEnv g_env_colours;     // the envsettings' Particle Colour and Ramp Colour (the window's swatches)
 static bool g_has_env_colours = false;
 static bool g_has_1080 = false;   // a 1080p record was found (and has not failed to prepare)
-static int g_res = 720;           // the resolution playing
+static int g_res = 1080;          // the height playing
+static uint32_t g_mon_w = 1920, g_mon_h = 1080;   // primary monitor physical pixels
+static bool g_discrete_gpu = true;                // discrete GPU allows Auto up to 5K; iGPU caps Auto at 1440p
+
+static void resolve_win_resolution(int setting_res, uint32_t mon_w, uint32_t mon_h, bool discrete_gpu,
+                                   bool has_1080, bool preview, uint32_t& out_w, uint32_t& out_h, bool& use_1080)
+{
+    auto round4 = [](uint32_t x) { return (x + 3u) & ~3u; };
+    if (!has_1080 || setting_res == 720) {
+        use_1080 = false; out_w = 1280; out_h = 720; return;
+    }
+    if (setting_res > 0) {
+        uint32_t h = (uint32_t)setting_res;
+        if (h < 1080u) h = 1080u;
+        if (h > 2880u) h = 2880u;
+        h = round4(h);
+        out_h = h;
+        out_w = round4((h * 16u + 4u) / 9u);
+        use_1080 = true;
+        return;
+    }
+    if (preview) {
+        use_1080 = true; out_w = 1920; out_h = 1080; return;
+    }
+    uint32_t need_h = mon_h;
+    const uint32_t from_w = (mon_w * 9u + 15u) / 16u;
+    if (from_w > need_h) need_h = from_w;
+    if (!mon_w || !mon_h) need_h = 1080u;
+    if (need_h <= 900u) {
+        use_1080 = false; out_w = 1280; out_h = 720; return;
+    }
+    const uint32_t cap = discrete_gpu ? 2880u : 1440u;
+    uint32_t h = need_h;
+    if (h < 1080u) h = 1080u;
+    if (h > cap) h = cap;
+    h = round4(h);
+    out_h = h;
+    out_w = round4((h * 16u + 4u) / 9u);
+    use_1080 = true;
+}
 static std::atomic<bool> g_quit{ false };
 static bool g_open_settings = false;   // --settings: open the window once the first record plays
 static std::atomic<bool> g_playing{ false };   // a record has played (FURY_SETTINGS_ACTIONS waits for it)
@@ -666,6 +733,24 @@ static SettingsHost settings_host()
 {
     SettingsHost h;
     h.has_1080 = g_has_1080; h.has_fx = g_has_fx; h.has_theme = g_has_theme;
+    uint32_t aw = 1280, ah = 720; bool a1080 = false;
+    resolve_win_resolution(0, g_mon_w, g_mon_h, g_discrete_gpu, g_has_1080, false, aw, ah, a1080);
+    h.display_w = g_mon_w; h.display_h = g_mon_h;
+    h.auto_w = aw; h.auto_h = ah;
+    if (!g_has_1080) {
+        h.res_hint = L"1080p data not found: playing 720p (2\x00D7 MSAA).";
+    } else {
+        const std::wstring mon = std::to_wstring(g_mon_w) + L"\x00D7" + std::to_wstring(g_mon_h);
+        const std::wstring rec = std::to_wstring(aw) + L"\x00D7" + std::to_wstring(ah);
+        if (ah >= 2160)
+            h.res_hint = L"Monitor " + mon + L" \x2014 Auto matches at " + rec + L". Try 1440p or 1080p for lower GPU power.";
+        else if (ah >= 1440)
+            h.res_hint = L"Monitor " + mon + L" \x2014 Auto matches at " + rec + L". Try 1080p for lower power or 4K to supersample.";
+        else if (a1080)
+            h.res_hint = L"Monitor " + mon + L" \x2014 Auto matches at " + rec + L". Pick 1440p/4K to supersample, or 720p (2\x00D7 MSAA).";
+        else
+            h.res_hint = L"Monitor " + mon + L" \x2014 Auto picks 720p (2\x00D7 MSAA). Pick 1080p+ to supersample.";
+    }
     h.model_root = g_model_root;
     if (g_no_models) h.status = kNoModelsHint;
     h.has_game_colours = g_has_env_colours;
@@ -903,20 +988,30 @@ static bool make_chain(Gpu& g, Swap& s, const Image& out)
         VkCommandBuffer c = s.blits[i];
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         vkBeginCommandBuffer(c, &bi);
-        VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        b.image = s.images[i];
-        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };   // the frame's last draw, then the copy
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                             1, &mb, 0, nullptr, 1, &b);
+        VkImageMemoryBarrier sb{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        sb.srcQueueFamilyIndex = sb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        sb.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        sb.image = s.images[i];
+        sb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; sb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        sb.srcAccessMask = 0; sb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &sb);
+        // Player leaves output in SHADER_READ_ONLY_OPTIMAL; transition to TRANSFER_SRC_OPTIMAL for blit.
+        VkImageMemoryBarrier ob{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        ob.srcQueueFamilyIndex = ob.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ob.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, out.base_mip, 1, 0, 1 };
+        ob.image = out.img;
+        ob.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; ob.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ob.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        ob.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(c,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ob);
         // Stretched to the window; at the window's own size (1080p on a
         // 1920x1080 monitor) pixel for pixel: NEAREST over equal extents.
         VkImageBlit r{};
-        r.srcSubresource = r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        r.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, out.base_mip, 0, 1 };
+        r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         r.srcOffsets[1] = { (int32_t)out.w, (int32_t)out.h, 1 };
         r.dstOffsets[1] = { (int32_t)s.extent.width, (int32_t)s.extent.height, 1 };
         bool same = out.w == s.extent.width && out.h == s.extent.height;
@@ -939,12 +1034,16 @@ static bool make_chain(Gpu& g, Swap& s, const Image& out)
             cb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; cb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cb, 0, nullptr, 0, nullptr);
         }
-        vkCmdBlitImage(c, out.img, VK_IMAGE_LAYOUT_GENERAL, s.images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vkCmdBlitImage(c, out.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.images[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                        1, &r, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = 0;
+        sb.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; sb.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        sb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; sb.dstAccessMask = 0;
         vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
-                             0, nullptr, 0, nullptr, 1, &b);
+                             0, nullptr, 0, nullptr, 1, &sb);
+        ob.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; ob.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ob.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; ob.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &ob);
         vkEndCommandBuffer(c);
     }
     return true;
@@ -1065,10 +1164,12 @@ struct Desk {
     LARGE_INTEGER last_tick;
 };
 
-// The resolution item asks for another record than the one playing.
-static bool res_changed(int playing)
+// The resolution item asks for another record or output size than the one playing.
+static bool res_changed(uint32_t playing_w, uint32_t playing_h, bool playing_1080)
 {
-    return g_settings.res != playing && (g_settings.res == 720 || g_has_1080);
+    uint32_t rw = 0, rh = 0; bool hd = false;
+    resolve_win_resolution(g_settings.res, g_mon_w, g_mon_h, g_discrete_gpu, g_has_1080, g_preview, rw, rh, hd);
+    return rw != playing_w || rh != playing_h || hd != playing_1080;
 }
 
 // FURY_LOG=<file>: one line per live change of the settings (what, how, how long).
@@ -1237,7 +1338,8 @@ static bool wait_for_models(Desk& k)
 // effects in place (FuryScene::update_effects) or, for a shape key, by a new
 // player and scene that take over the old ones' state (rebuild); a failed
 // rebuild returns true, and the caller prepares the record anew.
-static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, std::string& err)
+static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args,
+                 uint32_t render_w, uint32_t render_h, bool use_1080, std::string& err)
 {
     std::unique_ptr<Player> player(new Player(g));
     std::unique_ptr<FuryScene> scene(new FuryScene);
@@ -1262,6 +1364,8 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
     }
     if (!g_preview && models.files.empty()) return wait_for_models(k);
     if (!player->load(d.rec, d.spv, err, kLiveRing)) return false;
+    if (!args && use_1080 && render_w && render_h && (render_w != 1920 || render_h != 1080))
+        player->set_render_scale(render_w, render_h);
     if (g_preview) {
         std::string skipped;
         if (!scene->load_models(*player, models.files, models.names, skipped, err)) {
@@ -1301,7 +1405,11 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
     live_log("%s: morph wait %g s\n", g_preview ? "preview" : "furia-lwp", (double)g_settings.morph_wait);
     live_log("%s: colours %s\n", g_preview ? "preview" : "furia-lwp", g_settings.fx.colours.spec().c_str());
     g_has_fx = scene->has_fx();
-    g_res = scene->height();
+    g_res = player->output() ? (int)player->output()->h : scene->height();
+    if (!g_preview && player->output())
+        live_log("furia-lwp: playing %ux%u (setting=%d, monitor %ux%u, %s GPU)\n",
+                 player->output()->w, player->output()->h, g_settings.res, g_mon_w, g_mon_h,
+                 g_discrete_gpu ? "discrete" : "integrated");
     if (g_open_settings) { g_open_settings = false; settings_open(settings_host()); }
     g_playing = true;
     Swap s;
@@ -1360,8 +1468,10 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
         std::unique_ptr<FuryScene> ns(new FuryScene);
         ns->set_effects(g_settings.fx);
         fury_mem_stage("furia-lwp: rebuild (Apply)");
-        if (!np->load(d.rec, d.spv, why, kLiveRing) || !load_set(*np, *ns, set, why) ||
-            !ns->prepare(*np, np->draws() > FuryScene::kBaseDraws, why))
+        if (!np->load(d.rec, d.spv, why, kLiveRing)) return false;
+        if (!args && use_1080 && render_w && render_h && (render_w != 1920 || render_h != 1080))
+            np->set_render_scale(render_w, render_h);
+        if (!load_set(*np, *ns, set, why) || !ns->prepare(*np, np->draws() > FuryScene::kBaseDraws, why))
             return false;
         np->mem_report("furia-lwp: rebuild (Apply)");
         ns->set_kind(kind);
@@ -1382,7 +1492,8 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
     ULONGLONG checked = 0;
     int chain_fps = g_settings.fps;
     bool paused = false, rebuild_failed = false;
-    const int playing = g_res;
+    const uint32_t playing_w = render_w, playing_h = render_h;
+    const bool playing_1080 = use_1080;
     while (!g_quit) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
@@ -1390,7 +1501,7 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
             TranslateMessage(&m); DispatchMessageW(&m);
         }
         // The settings window's Apply, between frames.
-        if (take_request() && !(!args && res_changed(playing))) {
+        if (take_request() && !(!args && res_changed(playing_w, playing_h, playing_1080))) {
             vkWaitForFences(g.device, 1, &s.fence, VK_TRUE, UINT64_MAX);
             const auto t0 = std::chrono::steady_clock::now();
             // The model set: rebuilt when the files it gives changed (a
@@ -1436,7 +1547,7 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
                          (double)g_settings.morph_wait, scene->logic().morph_end(), scene->logic().hold_clock());
             }
         }
-        if (g_quit || (!args && res_changed(playing))) break;
+        if (g_quit || (!args && res_changed(playing_w, playing_h, playing_1080))) break;
         if (!g_preview) {
             // FURY_SHOT_SCRIPT's shots that are due (drawn frames only: a paused
             // wallpaper takes them when it draws again).
@@ -1807,6 +1918,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    {
+        MONITORINFO pmi{ sizeof pmi };
+        if (GetMonitorInfoW(MonitorFromPoint({ 0, 0 }, MONITOR_DEFAULTTOPRIMARY), &pmi)) {
+            const long mw = pmi.rcMonitor.right - pmi.rcMonitor.left;
+            const long mh = pmi.rcMonitor.bottom - pmi.rcMonitor.top;
+            if (mw > 0 && mh > 0) { g_mon_w = (uint32_t)mw; g_mon_h = (uint32_t)mh; }
+        }
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);   // WASAPI (music.h)
     InitializeCriticalSection(&g_lock);
     fury_mem_stage("furia-lwp: COM");
@@ -1889,7 +2008,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (headless) {
         // No wallpaper: whether the record is a spliced one is told by its
         // name here (fx/modes_fx*, static_fx), not by preparing it.
-        const std::string& r = args ? given.rec : g_settings.res == 1080 && g_has_1080 ? d1080.rec : d720.rec;
+        const std::string& r = args ? given.rec : (g_settings.res != 720 && g_has_1080) ? d1080.rec : d720.rec;
         const size_t slash = r.find_last_of("\\/");
         g_has_fx = !data.empty() || r.find("fx", slash == std::string::npos ? 0 : slash) != std::string::npos;   // data/: spliced
         int rc = 0;
@@ -2032,6 +2151,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     else if (fury_mem_stage("furia-lwp: before the Vulkan instance"), !g.init(true, err)) rc = fail(err);
     else {
         fury_mem_stage("furia-lwp: Vulkan instance and device");
+        g_discrete_gpu = g.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+        if (k.mon.right > k.mon.left && k.mon.bottom > k.mon.top) {
+            g_mon_w = (uint32_t)(k.mon.right - k.mon.left);
+            g_mon_h = (uint32_t)(k.mon.bottom - k.mon.top);
+        }
         VkWin32SurfaceCreateInfoKHR sci{ VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
         sci.hinstance = inst; sci.hwnd = k.wnd;
         VkBool32 ok = VK_FALSE;
@@ -2040,17 +2164,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
             rc = fail(g_preview ? "cannot present to the preview window" : "cannot present to the desktop window");
         }
         // One record at a time; a change of the resolution item ends play()
-        // and the other is prepared, in this process. A 1080p record that
-        // cannot be prepared is dropped (the item greyed) and 720p plays.
+        // and the other is prepared, in this process. A high-res scale that
+        // fails falls back to 1080p; a 1080p record that cannot be prepared
+        // falls back to 720p.
         while (rc == 0 && !g_quit && !g_shell_lost) {
-            const bool hd = !args && g_settings.res == 1080 && g_has_1080;
-            g_res = hd ? 1080 : 720;
+            uint32_t rw = 1280, rh = 720; bool hd = false;
+            if (!args) resolve_win_resolution(g_settings.res, g_mon_w, g_mon_h, g_discrete_gpu, g_has_1080, g_preview, rw, rh, hd);
+            g_res = (int)rh;
             const Data& d = args ? given : hd ? d1080 : d720;
-            if (!play(g, k, d, env, args, err)) {
+            if (!play(g, k, d, env, args, rw, rh, hd, err)) {
                 if (g_preview_bad) {
                     live_log("preview: the file is rejected: %s", err.c_str());
                     rc = fail("This file cannot be previewed:\n" + err);
                     break;
+                }
+                if (hd && (rw > 1920 || rh > 1080)) {
+                    live_log("furia-lwp: %ux%u failed (%s): falling back to 1080p\n", rw, rh, err.c_str());
+                    EnterCriticalSection(&g_lock);
+                    g_settings.res = 1080;
+                    LeaveCriticalSection(&g_lock);
+                    continue;
                 }
                 if (hd) { g_has_1080 = false; continue; }
                 rc = fail(err);

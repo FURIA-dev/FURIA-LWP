@@ -1,7 +1,7 @@
-// FURIA-LWP macOS Vulkan/MoltenVK renderer: wraps the shared src/ core
-// (Gpu, Player, FuryScene, FuryEnv, FuryMenuTheme, FuryGameClock) and
-// presents its 720p/1080p output onto one or more CAMetalLayer swapchains
-// (desktop wallpaper displays, or a single letterboxed preview window).
+// FURIA-LWP macOS native Metal renderer: wraps the shared src/ core
+// (FuryScene, FuryEnv, FuryMenuTheme, FuryGameClock) over furia_metal_player.mm
+// and presents 720p..5K / Auto display-matched output onto one or more
+// CAMetalLayer surfaces (desktop wallpaper displays or a preview window).
 #pragma once
 
 #include "furia_settings.h"
@@ -45,6 +45,13 @@ struct MacRendererInfo {
     MacGpuTier gpu_tier = kMacGpuHigh;
     MacPerfPreset recommended_preset = kMacPerfFull;
     std::string gpu_summary;
+    uint32_t display_w = 0;
+    uint32_t display_h = 0;
+    uint32_t auto_w = 1920;
+    uint32_t auto_h = 1080;
+    uint32_t render_w = 1920;
+    uint32_t render_h = 1080;
+    std::string res_suggestion;
 };
 
 class MacRenderer {

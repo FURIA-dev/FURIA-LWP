@@ -171,8 +171,8 @@ NSString* music_source_label(int m)
 @property (nonatomic, strong) NSMutableArray<FuriaModelItem*>* allItems;
 
 // Display & Performance
-@property (nonatomic, strong) NSButton* res720Btn;
-@property (nonatomic, strong) NSButton* res1080Btn;
+@property (nonatomic, strong) NSPopUpButton* resPopup;
+@property (nonatomic, strong) NSTextField* resHintLabel;
 @property (nonatomic, strong) NSButton* glitchBtn;
 @property (nonatomic, strong) NSButton* allDisplaysBtn;
 @property (nonatomic, strong) NSButton* loginBtn;
@@ -265,30 +265,32 @@ static FuriaSettingsController* g_settings_ctrl = nil;
     // ===================== Column 1 (x=14, w=292) =====================
 
     // Display
-    NSBox* bDisp = make_box(@"Display", NSMakeRect(14, 468, 292, 140));
+    NSBox* bDisp = make_box(@"Display", NSMakeRect(14, 452, 292, 156));
     [root addSubview:bDisp];
     NSView* dC = bDisp.contentView;
-    [dC addSubview:make_label(@"Resolution:", NSMakeRect(8, 92, 72, 18), NO)];
-    self.res720Btn = make_radio(@"720p", NSMakeRect(84, 92, 62, 18), self, @selector(onResChanged:));
-    self.res1080Btn = make_radio(@"1080p", NSMakeRect(154, 92, 70, 18), self, @selector(onResChanged:));
-    [dC addSubview:self.res720Btn];
-    [dC addSubview:self.res1080Btn];
-    self.glitchBtn = make_checkbox(@"Glitch effect", NSMakeRect(8, 66, 260, 18), self, @selector(onSimpleChanged:));
-    self.allDisplaysBtn = make_checkbox(@"Show on all displays", NSMakeRect(8, 42, 260, 18), self, @selector(onSimpleChanged:));
-    self.loginBtn = make_checkbox(@"Open at login", NSMakeRect(8, 18, 260, 18), self, @selector(onSimpleChanged:));
+    [dC addSubview:make_label(@"Resolution:", NSMakeRect(8, 104, 70, 18), NO)];
+    self.resPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(76, 100, 200, 24) pullsDown:NO];
+    self.resPopup.target = self;
+    self.resPopup.action = @selector(onResChanged:);
+    [dC addSubview:self.resPopup];
+    self.resHintLabel = make_label(@"", NSMakeRect(8, 72, 268, 26), YES);
+    [dC addSubview:self.resHintLabel];
+    self.glitchBtn = make_checkbox(@"Glitch effect", NSMakeRect(8, 50, 260, 18), self, @selector(onSimpleChanged:));
+    self.allDisplaysBtn = make_checkbox(@"Show on all displays", NSMakeRect(8, 28, 260, 18), self, @selector(onSimpleChanged:));
+    self.loginBtn = make_checkbox(@"Open at login", NSMakeRect(8, 6, 260, 18), self, @selector(onSimpleChanged:));
     [dC addSubview:self.glitchBtn];
     [dC addSubview:self.allDisplaysBtn];
     [dC addSubview:self.loginBtn];
 
     // Performance & Power
-    NSBox* bPerf = make_box(@"Performance & power", NSMakeRect(14, 330, 292, 132));
+    NSBox* bPerf = make_box(@"Performance & power", NSMakeRect(14, 318, 292, 128));
     [root addSubview:bPerf];
     NSView* pfC = bPerf.contentView;
-    self.gpuLabel = make_label(@"GPU:", NSMakeRect(8, 86, 268, 16), YES);
+    self.gpuLabel = make_label(@"GPU:", NSMakeRect(8, 84, 268, 16), YES);
     self.gpuLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [pfC addSubview:self.gpuLabel];
-    [pfC addSubview:make_label(@"Detail:", NSMakeRect(8, 56, 48, 18), NO)];
-    self.perfPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(56, 52, 220, 24) pullsDown:NO];
+    [pfC addSubview:make_label(@"Detail:", NSMakeRect(8, 54, 48, 18), NO)];
+    self.perfPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(56, 50, 220, 24) pullsDown:NO];
     [self.perfPopup addItemsWithTitles:@[
         @"Full (1:1 game)",
         @"Balanced (lighter GPU)",
@@ -304,29 +306,29 @@ static FuriaSettingsController* g_settings_ctrl = nil;
     [pfC addSubview:self.pauseBatteryBtn];
 
     // Music reaction
-    NSBox* bMusic = make_box(@"Music reaction", NSMakeRect(14, 166, 292, 158));
+    NSBox* bMusic = make_box(@"Music reaction", NSMakeRect(14, 158, 292, 154));
     [root addSubview:bMusic];
     NSView* mC = bMusic.contentView;
-    [self addFxBox:@"React to music" key:"music" inView:mC y:112];
-    [self addFxBox:@"Particle pulse" key:"particle_pulse" inView:mC y:90];
+    [self addFxBox:@"React to music" key:"music" inView:mC y:110];
+    [self addFxBox:@"Particle pulse" key:"particle_pulse" inView:mC y:89];
     [self addFxBox:@"Glow attack (halo flares on beat)" key:"glow_pulse" inView:mC y:68];
-    [self addFxBox:@"Wave follows the music" key:"wave" inView:mC y:46];
+    [self addFxBox:@"Wave follows the music" key:"wave" inView:mC y:47];
     [mC addSubview:make_label(@"Mac audio response:", NSMakeRect(8, 22, 126, 16), NO)];
     self.respSlider = [NSSlider sliderWithValue:20 minValue:10 maxValue:40 target:self action:@selector(onRespSlider:)];
     self.respSlider.frame = NSMakeRect(132, 20, 108, 20);
     [mC addSubview:self.respSlider];
     self.respVal = make_label(@"2.0", NSMakeRect(244, 22, 34, 16), NO);
     [mC addSubview:self.respVal];
-    self.musicSourceLabel = make_label(@"", NSMakeRect(8, 4, 268, 15), YES);
+    self.musicSourceLabel = make_label(@"", NSMakeRect(8, 3, 268, 15), YES);
     [mC addSubview:self.musicSourceLabel];
 
     // Particles
-    NSBox* bPart = make_box(@"Particles", NSMakeRect(14, 54, 292, 106));
+    NSBox* bPart = make_box(@"Particles", NSMakeRect(14, 52, 292, 100));
     [root addSubview:bPart];
     NSView* ptC = bPart.contentView;
-    [self addFxBox:@"Colour ramp" key:"colour_ramp" inView:ptC y:62];
-    [self addFxBox:@"Fog" key:"fog" inView:ptC y:42];
-    [self addFxBox:@"Depth of field" key:"dof" inView:ptC y:22];
+    [self addFxBox:@"Colour ramp" key:"colour_ramp" inView:ptC y:58];
+    [self addFxBox:@"Fog" key:"fog" inView:ptC y:39];
+    [self addFxBox:@"Depth of field" key:"dof" inView:ptC y:20];
     [self addFxBox:@"Brightness pulse at start-up" key:"start_pulse" inView:ptC y:2];
 
     // ===================== Column 2 (x=314, w=286) =====================
@@ -496,10 +498,38 @@ static FuriaSettingsController* g_settings_ctrl = nil;
     [self updateStatus:[NSString stringWithUTF8String:rinfo_.status.c_str()]];
 }
 
+- (void)rebuildResolutionPopup {
+    [self.resPopup removeAllItems];
+    auto addItem = ^(NSString* title, NSInteger tag, BOOL enabled) {
+        NSMenuItem* mi = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        mi.tag = tag;
+        mi.enabled = enabled;
+        [self.resPopup.menu addItem:mi];
+    };
+    NSString* autoTitle = (rinfo_.auto_w > 0 && rinfo_.auto_h > 0)
+                              ? [NSString stringWithFormat:@"Auto — Match display (%ux%u)", rinfo_.auto_w, rinfo_.auto_h]
+                              : @"Auto — Match display";
+    addItem(autoTitle, 0, YES);
+    addItem(@"720p (1280×720, 2× MSAA)", 720, YES);
+    addItem(@"1080p (1920×1080 — fast)", 1080, rinfo_.has_1080);
+    addItem(@"1440p (2560×1440 — HiDPI)", 1440, rinfo_.has_1080);
+    addItem(@"4K (3840×2160 — Ultra)", 2160, rinfo_.has_1080);
+    addItem(@"5K (5120×2880 — Native Retina)", 2880, rinfo_.has_1080);
+
+    // If user entered a custom height in settings.ini (e.g. 2236), keep it selectable.
+    NSInteger wantTag = editing_.res <= 0 ? 0 : editing_.res;
+    if (![self.resPopup selectItemWithTag:wantTag]) {
+        addItem([NSString stringWithFormat:@"Custom (%dp)", editing_.res], wantTag, rinfo_.has_1080);
+        [self.resPopup selectItemWithTag:wantTag];
+    }
+    self.resPopup.autoenablesItems = NO;
+    self.resHintLabel.stringValue = rinfo_.res_suggestion.empty()
+                                        ? @"Auto matches your display; 720p–5K available."
+                                        : [NSString stringWithUTF8String:rinfo_.res_suggestion.c_str()];
+}
+
 - (void)syncControlsFromEditing {
-    self.res720Btn.state = (editing_.res != 1080) ? NSControlStateValueOn : NSControlStateValueOff;
-    self.res1080Btn.state = (editing_.res == 1080) ? NSControlStateValueOn : NSControlStateValueOff;
-    self.res1080Btn.enabled = rinfo_.has_1080;
+    [self rebuildResolutionPopup];
 
     self.glitchBtn.state = editing_.glitch ? NSControlStateValueOn : NSControlStateValueOff;
     self.glitchBtn.enabled = rinfo_.has_fx;
@@ -737,9 +767,9 @@ static bool wsame_ci(const std::wstring& a, const std::wstring& b)
 // ---- Actions ----------------------------------------------------------------
 
 - (void)onResChanged:(id)sender {
-    editing_.res = (sender == self.res1080Btn) ? 1080 : 720;
-    self.res720Btn.state = (editing_.res != 1080) ? NSControlStateValueOn : NSControlStateValueOff;
-    self.res1080Btn.state = (editing_.res == 1080) ? NSControlStateValueOn : NSControlStateValueOff;
+    (void)sender;
+    NSMenuItem* sel = self.resPopup.selectedItem;
+    editing_.res = sel ? (int)sel.tag : 0;
     [self.perfPopup selectItemAtIndex:(NSInteger)macos_detect_perf_preset(editing_)];
 }
 
