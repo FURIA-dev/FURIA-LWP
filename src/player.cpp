@@ -702,6 +702,19 @@ void Player::barrier(VkCommandBuffer c)
                          1, &mb, 0, nullptr, 0, nullptr);
 }
 
+void Player::flush_clear(Obj& ob, VkCommandBuffer c)
+{
+    if (!ob.pending_clear) return;
+    ob.pending_clear = false;
+    const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    vkCmdClearColorImage(c, ob.im.img, VK_IMAGE_LAYOUT_GENERAL, &ob.clear_val, 1, &r);
+    if (ob.ms.img) {
+        vkCmdClearColorImage(c, ob.ms.img, VK_IMAGE_LAYOUT_GENERAL, &ob.clear_val, 1, &r);
+        ob.ms_state = MS_SYNC;
+    }
+    barrier(c);
+}
+
 void Player::upload(Image& im, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                     const uint8_t* rows, uint32_t row_bytes)
 {
@@ -2359,7 +2372,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             (d == blend_draw_ && !blend_cmds_.empty()))
             return false;
         if (st.ntargets != k.ntargets || !st.ntargets) return false;
-        for (uint32_t i = 0; i < st.ntargets; i++) if (st.targets[i] != k.targets[i] || !objs_.count(st.targets[i])) return false;
+        for (uint32_t i = 0; i < st.ntargets; i++) {
+            if (st.targets[i] != k.targets[i] || !objs_.count(st.targets[i])) return false;
+            if (objs_[st.targets[i]].pending_clear) return false;
+        }
         const bool wd = st.depth && objs_.count(st.depth);
         if (wd != k.with_depth || (wd && st.depth != k.depth)) return false;
         // The sample grid as the draw below takes it, with no twin to make:
@@ -2457,6 +2473,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         case REC_TARGET_WRITE: {
             if (!objs_.count(w[0])) break;   // not made (live: no drawn draw sees it)
             Obj& t = objs_[w[0]];
+            flush_clear(t, cmd_);
             ms_to_grid(&t);   // the rest of the grid must be current
             upload(t.im, 0, w[1], w[2], w[3], w[4], p + 24, w[5]);
             if (t.ms.img) t.ms_state = MS_GRID;
@@ -2519,6 +2536,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 make_image(ob.im, t.fmt, t.w, t.h, 1, false);
                 break;
             }
+            flush_clear(objs_[w[1]], cmd_);
             ms_to_grid(target_of(w[1]));
             const Image& t = objs_[w[1]].im;
             Obj& ob = objs_[w[0]]; ob.kind = 1;
@@ -2534,6 +2552,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         case REC_COPY_TARGET: {
             if (!objs_.count(w[0]) || !objs_.count(w[2])) break;   // not made (live: past the drawn range)
             if (mem_on_) { mem_used(w[0]); mem_used(w[2]); }
+            flush_clear(objs_[w[2]], cmd_);
             ms_to_grid(target_of(w[2]));
             const Image& t = objs_[w[2]].im;
             VkImageCopy c{};
@@ -2547,13 +2566,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         }
         case REC_CLEAR_COLOR: case REC_CLEAR_COLOR_RECT: {
             if (!objs_.count(w[0])) break;   // not made (live: no drawn draw sees it)
-            const Image& t = objs_[w[0]].im;
             VkClearColorValue c; memcpy(c.float32, p + 4, 16);
             if (op == REC_CLEAR_COLOR_RECT) {
                 fprintf(stderr, "player: draw %u clears a rectangle; whole target cleared\n", draw);
             }
-            const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCmdClearColorImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
             Obj& to = objs_[w[0]];
             uint32_t gx = 1, gy = 1;
             if (!to.ms.img && twin_due(w[0], o, gx, gy)) {   // twin_clear(): its twin now, cleared below
@@ -2562,11 +2578,11 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 twins_cleared++;
                 twin_list += (twin_list.empty() ? "" : ", ") + std::to_string(w[0]) + " before draw " + std::to_string(draw + 1);
             }
-            if (to.ms.img) {   // a twin: both cleared
-                vkCmdClearColorImage(cmd_, to.ms.img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
-                to.ms_state = MS_SYNC;
-            }
-            barrier();
+            // Fold into the next render pass's VK_ATTACHMENT_LOAD_OP_CLEAR in live mode
+            // (eliminating standalone vkCmdClearColorImage and tile loads on TBDR GPUs).
+            to.pending_clear = true;
+            to.clear_val = c;
+            if (!live) flush_clear(to, cmd_);
             if (live && draw <= last_draw) written_.push_back(w[0]);
             break;
         }
@@ -2619,6 +2635,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             draw = w[0];
             mem_draw_ = draw;
             if (live && seg_at < segs_.size() && draw == segs_[seg_at].first) {   // a segment starts: its own command buffer
+                for (auto& kv : objs_) flush_clear(kv.second, cmd_);
                 if (seg_at == 0) {
                     for (auto& kv : objs_) if (kv.second.ms.img) seg_ms[kv.first] = kv.second.ms_state;
                     cmd_ = seg_cmds_[0];
@@ -2627,6 +2644,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 }
                 seg_at++;
             } else if (live && !segs_.empty() && draw == segs_.back().last + 1) {
+                for (auto& kv : objs_) flush_clear(kv.second, cmd_);
                 seg_end(tail_cmd_);
             }
 #ifdef __ANDROID__
@@ -2693,8 +2711,14 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 if (draw == inst_draw_ || draw == blend_draw_) { err = "draw " + std::to_string(draw) + " cannot be skipped"; return false; }
                 break;
             }
-            for (uint32_t u = 0; u < 16; u++)   // what it samples: grids current
-                if (st.tex.mask >> u & 1) ms_to_grid(target_of(st.tex.unit[u].handle));
+            for (uint32_t u = 0; u < 16; u++) {   // what it samples: clears flushed & grids current
+                if (st.tex.mask >> u & 1) {
+                    if (Obj* to = target_of(st.tex.unit[u].handle)) {
+                        flush_clear(*to, cmd_);
+                        ms_to_grid(to);
+                    }
+                }
+            }
             if (mem_on_) {
                 for (uint32_t i = 0; i < st.ntargets; i++) mem_used(st.targets[i]);
                 if (st.depth && objs_.count(st.depth)) mem_used(st.depth);
@@ -2769,8 +2793,11 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 if (!msi) fprintf(stderr, "player: draw %u: a %ux%u antialiased target drawn at its sample grid\n", draw, st.sx, st.sy);
             }
             for (uint32_t i = 0; i < st.ntargets; i++) {
-                if (msi) ms_to_twin(&objs_[st.targets[i]]);
-                else ms_to_grid(&objs_[st.targets[i]]);
+                Obj& ob = objs_[st.targets[i]];
+                if (!ob.pending_clear) {   // pending clear folds into LOAD_OP_CLEAR; no conversion needed
+                    if (msi) ms_to_twin(&ob);
+                    else ms_to_grid(&ob);
+                }
             }
             if (with_depth) {
                 if (msi) ms_to_twin(&objs_[st.depth]);
@@ -2784,10 +2811,19 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             const uint32_t rw = t0.w / sx, rh = t0.h / sy;
             VkRenderingAttachmentInfo ca[4]{};
             for (uint32_t i = 0; i < st.ntargets; i++) {
+                Obj& ob = objs_[st.targets[i]];
                 ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-                ca[i].imageView = msi ? objs_[st.targets[i]].ms.view : objs_[st.targets[i]].im.view;
+                ca[i].imageView = msi ? ob.ms.view : ob.im.view;
                 ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-                ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                if (ob.pending_clear && !open_.cb) {
+                    ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    ca[i].clearValue.color = ob.clear_val;
+                    ob.pending_clear = false;
+                    if (ob.ms.img) ob.ms_state = msi ? MS_TWIN : MS_GRID;
+                } else {
+                    ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                }
             }
             VkRenderingAttachmentInfo da{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
             if (with_depth) {
@@ -2818,9 +2854,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 const uint32_t y1 = std::min((st.sc[1] + st.sc[3] + sy - 1) / sy, rh);
                 sc = { { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
             }
-            // dont_care_loads(): a draw that begins its pass (open_ is the pass it
-            // joins) and overwrites every sample of its one target.
-            if (live && dont_care_ && !inst && !(draw == blend_draw_ && !blend_cmds_.empty()) && !open_.cb) {
+            // dont_care_loads(): a draw that begins its pass (and is not already CLEAR)
+            // and overwrites every sample of its one target.
+            if (live && dont_care_ && !inst && !(draw == blend_draw_ && !blend_cmds_.empty()) && !open_.cb &&
+                ca[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
                 const bool pf = is_per_frame(draw);
                 std::string why;
                 rec_pipeline r;
@@ -2947,6 +2984,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         }
     }
     close_pass();
+    for (auto& kv : objs_) flush_clear(kv.second, cmd_);
     note_would();
     if (live && !segs_.empty() && cmd_ != tail_cmd_ && cmd_ != frame_cmd_ && cmd_ != post_cmd_ && cmd_ != blend_post_cmd_)
         seg_end(tail_cmd_);
