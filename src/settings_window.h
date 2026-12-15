@@ -11,12 +11,13 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 // What the window edits (settings.ini's keys of the same names).
 struct SettingsView {
-    int res = 720;               // [display] resolution
+    int res = 720;               // [display] resolution (720 default, 0 = Auto, 1080, 1440, 2160, 2880)
     bool glitch = true;          // [display] glitch
     FuryEffects fx;              // [effects]; fx.colours: [colours]
     float pc_response = 2.0f;    // [music] pc_response
@@ -31,9 +32,12 @@ struct SettingsView {
 
 // The host's side. Every callback is called on the window's thread.
 struct SettingsHost {
-    bool has_1080 = false;       // a 1080p record (else 1080p greyed)
+    bool has_1080 = false;       // a 1080p record (else only Auto/720p offered)
     bool has_fx = false;         // the record is a spliced one (else the glitch greyed)
     bool has_theme = false;      // the menu theme's table (Default's music source)
+    uint32_t display_w = 0, display_h = 0;   // primary monitor physical pixels
+    uint32_t auto_w = 1920, auto_h = 1080;   // what Auto resolves to on this monitor/GPU
+    std::wstring res_hint;       // recommendation shown under Resolution
     std::wstring model_root;     // the models folder the tree shows (empty: none found)
     std::wstring status;         // shown on the status line when the window opens (empty: none)
     // The envsettings' Particle Colour and Particle Ramp Colour (the colours'
@@ -67,8 +71,8 @@ bool settings_set_run(bool on);
 //     dpi > 0 lays the window out at that DPI instead of its monitor's.
 //   settings_actions: a script run against the open window through its
 //     controls' messages, as clicks would: tokens separated by spaces,
-//       click:<name>  res720 res1080 glitch run default save apply, or an
-//                     [effects] key (fx key names: trail, glow, ...)
+//       click:<name>  resauto res720 res1080 res1440 res2160 res2880 glitch run
+//                     default save apply, or an [effects] key (trail, glow, ...)
 //       state:<name>  the same names: logs a checkbox's state, no click
 //       slider:<n>    the response slider at n tenths (10..40)
 //       hold:<i>      the model-hold slider at step i (0 game .. 14, 10 min);

@@ -620,7 +620,7 @@ bool Player::make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_
         r.fmt = fmt; r.w = w; r.h = h; r.mips = mips; r.samples = (uint32_t)samples;
         mem_.push_back(r);
     }
-    im.fmt = fmt; im.w = w; im.h = h; im.mips = mips; im.samples = samples;
+    im.fmt = fmt; im.w = w; im.h = h; im.rec_w = w; im.rec_h = h; im.mips = mips; im.samples = samples;
     im.aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)
                       : VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -1796,6 +1796,14 @@ uint32_t Player::frame_commands(VkCommandBuffer* out, uint32_t segments) const
     return n;
 }
 
+void Player::scaled_dims(uint32_t w, uint32_t h, uint32_t& ow, uint32_t& oh) const
+{
+    ow = w; oh = h;
+    if (!scale_w_ || !scale_h_ || rec_init_w_ != 1920 || rec_init_h_ != 1080) return;
+    if (w == 1920 && h == 1080) { ow = scale_w_; oh = scale_h_; }
+    else if (w == 960 && h == 540) { ow = std::max(2u, (scale_w_ / 2u) & ~1u); oh = std::max(2u, (scale_h_ / 2u) & ~1u); }
+}
+
 bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uint32_t>& per_frame,
                      const std::vector<Carry>& carry, const std::vector<Segment>& segments,
                      const std::vector<Read>& reads)
@@ -2063,6 +2071,19 @@ bool Player::make_set(VkBuffer buf, VkDeviceSize vsat, uint32_t vs_n, VkDeviceSi
 bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs,
                    const std::string& dump_final, std::string& err, const std::vector<uint32_t>& per_frame)
 {
+    // Detect the recording's full-res target dimensions (REC_INIT can be 1280x720 even on 1080.rec).
+    rec_init_w_ = rec_init_h_ = 0;
+    for (size_t o = 8; o + 8 <= rec_.size();) {
+        uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
+        if (op == REC_TARGET_CREATE && bytes >= 16) {
+            uint32_t tw, th;
+            memcpy(&tw, &rec_[o + 16], 4);
+            memcpy(&th, &rec_[o + 20], 4);
+            if ((uint64_t)tw * th > (uint64_t)rec_init_w_ * rec_init_h_) { rec_init_w_ = tw; rec_init_h_ = th; }
+        }
+        o += 8 + bytes;
+    }
+
     // A depth target only matters to a draw that tests depth or stencil;
     // the engine gives most passes one they never use (a 2560x720 D32S8
     // each). Those are not made, and their draws bind none: same pixels.
@@ -2090,6 +2111,14 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
     // others are made D32 alone (Gpu::depth_only_format): the same depth,
     // a stencil nothing reads.
     std::unordered_map<uint32_t, bool> stencil_used;
+    // When set_render_scale scales a REC_COPY_TARGET mip pyramid destination (e.g.
+    // 960x540 -> out_w/2 x out_h/2), scale both the destination texture and every
+    // mip-level source target consistently so copies stay exact.
+    struct CopyTexMeta { uint32_t w = 0, h = 0, mips = 1; bool has_upload = false; };
+    struct CopyPair { uint32_t dst = 0, mip = 0, src = 0; };
+    std::unordered_map<uint32_t, CopyTexMeta> copy_tex_meta;
+    std::vector<CopyPair> copy_pairs;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> scaled_copy_size;
     {
         uint32_t pipe = 0, depth = 0, draw = 0, targets[4] = {}, ntargets = 0, gx = 1, gy = 1;
         std::unordered_map<uint32_t, bool> read;   // sampled, copied, viewed: through shows to the source
@@ -2106,6 +2135,9 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 ntargets = w[0] > 4 ? 4 : w[0];
                 for (uint32_t i = 0; i < ntargets; i++) targets[i] = w[2 + i];
             }
+            if (op == REC_TEXTURE_CREATE) copy_tex_meta[w[0]] = { w[2], w[3], w[4] ? w[4] : 1, false };
+            if (op == REC_TEXTURE_UPLOAD && copy_tex_meta.count(w[0])) copy_tex_meta[w[0]].has_upload = true;
+            if (op == REC_COPY_TARGET && draw <= last_draw) copy_pairs.push_back({ w[0], w[1], w[2] });
             if (live) {
                 if (op == REC_SURFACE_VIEW || op == REC_SRGB_VIEW || op == REC_COLOR_SNAPSHOT) { shows[w[0]] = w[1]; read[w[1]] = true; }
                 if (op == REC_BIND_TEXTURES) memcpy(&bound, &rec_[o + 8], sizeof bound);
@@ -2156,6 +2188,15 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             for (int k = 0; k < 8 && shows.count(h); k++) read[h = shows[h]] = true;
         for (auto& kv : twin_only)
             if (read.count(kv.first) || !g.sample_shading) kv.second = 0;
+        for (const CopyPair& cp : copy_pairs) {
+            auto it = copy_tex_meta.find(cp.dst);
+            if (it == copy_tex_meta.end() || it->second.has_upload || cp.mip >= it->second.mips) continue;
+            uint32_t sw = it->second.w, sh = it->second.h;
+            scaled_dims(it->second.w, it->second.h, sw, sh);
+            if (sw == it->second.w && sh == it->second.h) continue;
+            scaled_copy_size[cp.dst] = { sw, sh };
+            scaled_copy_size[cp.src] = { std::max(1u, sw >> cp.mip), std::max(1u, sh >> cp.mip) };
+        }
     }
     auto make = [&](uint32_t id) {   // an object the drawn range needs (live), any (verification)
         if (!live || needed.count(id)) return true;
@@ -2426,7 +2467,11 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             if (!make(w[0])) break;
             Obj& ob = objs_[w[0]]; ob.kind = 1;
             mem_what_ = "texture"; mem_obj_ = w[0];
-            if (!make_image(ob.im, be_format(w[1]), w[2], w[3], w[4] ? w[4] : 1, false)) { err = "texture"; return false; }
+            uint32_t sw = w[2], sh = w[3];
+            auto sc_it = scaled_copy_size.find(w[0]);
+            if (sc_it != scaled_copy_size.end()) { sw = sc_it->second.first; sh = sc_it->second.second; }
+            if (!make_image(ob.im, be_format(w[1]), sw, sh, w[4] ? w[4] : 1, false)) { err = "texture"; return false; }
+            ob.im.rec_w = w[2]; ob.im.rec_h = w[3];
             // The crossbar is the view's (the port's vk_remap): sel = outputs A, R, G, B.
             vkDestroyImageView(g.device, ob.im.view, nullptr);
             VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -2444,8 +2489,13 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             if (!make(w[0])) break;
             Obj& ob = objs_[w[0]]; ob.kind = 2;
             mem_what_ = "target"; mem_obj_ = w[0];
-            if (!make_image(ob.im, be_format(w[1]), w[2], w[3], 1, true)) { err = "target"; return false; }
-            if (w[4]) upload(ob.im, 0, 0, 0, w[2], w[3], p + 24, w[4]);
+            uint32_t sw = w[2], sh = w[3];
+            auto sc_it = scaled_copy_size.find(w[0]);
+            if (sc_it != scaled_copy_size.end()) { sw = sc_it->second.first; sh = sc_it->second.second; }
+            else scaled_dims(w[2], w[3], sw, sh);
+            if (!make_image(ob.im, be_format(w[1]), sw, sh, 1, true)) { err = "target"; return false; }
+            ob.im.rec_w = w[2]; ob.im.rec_h = w[3];
+            if (w[4] && sw == w[2] && sh == w[3]) upload(ob.im, 0, 0, 0, w[2], w[3], p + 24, w[4]);
             else {
                 const VkClearColorValue zero{};
                 const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -2496,18 +2546,21 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             if (!depth_used.count(w[0])) break;
             Obj& ob = objs_[w[0]]; ob.kind = 4;
             mem_what_ = "depth"; mem_obj_ = w[0];
+            uint32_t sw = w[1], sh = w[2];
+            scaled_dims(w[1], w[2], sw, sh);
             const VkFormat fmt = live && !stencil_used.count(w[0]) && g.depth_only_format != VK_FORMAT_UNDEFINED
                                  ? g.depth_only_format : g.depth_format;
             auto to = twin_only.find(w[0]);
             if (to != twin_only.end() && to->second) {   // its twin alone (twin_only above)
                 const uint32_t sx = (uint32_t)to->second, sy = (uint32_t)(to->second >> 32);
-                ob.im.fmt = fmt; ob.im.w = w[1]; ob.im.h = w[2]; ob.im.mips = 1;
+                ob.im.fmt = fmt; ob.im.w = sw; ob.im.h = sh; ob.im.rec_w = w[1]; ob.im.rec_h = w[2]; ob.im.mips = 1;
                 ob.im.aspect = VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
                 if (!ms_twin(ob, sx, sy)) { err = "depth " + std::to_string(w[0]) + ": its twin"; return false; }
                 ob.ms_state = MS_TWIN;   // the only image: always the current one
                 break;
             }
-            if (!make_image(ob.im, fmt, w[1], w[2], 1, false)) { err = "depth"; return false; }
+            if (!make_image(ob.im, fmt, sw, sh, 1, false)) { err = "depth"; return false; }
+            ob.im.rec_w = w[1]; ob.im.rec_h = w[2];
             break;
         }
         case REC_COLOR_SNAPSHOT: {   // a texture holding the target as it is now
@@ -2524,6 +2577,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             Obj& ob = objs_[w[0]]; ob.kind = 1;
             if (mem_on_) { char b[48]; snprintf(b, sizeof b, "snapshot of %#x", w[1]); mem_what_ = b; mem_obj_ = w[0]; mem_used(w[1]); }
             make_image(ob.im, t.fmt, t.w, t.h, 1, false);
+            ob.im.rec_w = t.rec_w; ob.im.rec_h = t.rec_h;
             VkImageCopy c{};
             c.srcSubresource = c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
             c.extent = { t.w, t.h, 1 };
@@ -2539,7 +2593,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             VkImageCopy c{};
             c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
             c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, w[1], 0, 1 };
-            c.extent = { w[3], w[4], 1 };
+            c.extent = { t.w, t.h, 1 };
             vkCmdCopyImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, objs_[w[0]].im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
             barrier();
             if (live && draw <= last_draw) written_.push_back(w[0]);
@@ -2782,6 +2836,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             const uint32_t sx = msi ? st.sx : 1, sy = msi ? st.sy : 1;
             const Image& t0 = objs_[st.targets[0]].im;
             const uint32_t rw = t0.w / sx, rh = t0.h / sy;
+            const uint32_t rec_rw = (t0.rec_w ? t0.rec_w : t0.w) / sx;
+            const uint32_t rec_rh = (t0.rec_h ? t0.rec_h : t0.h) / sy;
             VkRenderingAttachmentInfo ca[4]{};
             for (uint32_t i = 0; i < st.ntargets; i++) {
                 ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -2804,22 +2860,34 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             ri.pStencilAttachment = with_depth && has_stencil(dfmt) ? &da : nullptr;
             VkPipeline pl = pipeline(st.pipe, with_depth, ms_key_of(msi, st.aa), inst, dfmt);
             if (!pl) break;
-            VkViewport vp{ st.vp[0], st.vp[1], st.vp[2], st.vp[3], 0.0f, 1.0f };
-            VkRect2D sc{ { (int32_t)st.sc[0], (int32_t)st.sc[1] }, { st.sc[2], st.sc[3] } };
+            VkViewport rec_vp{ st.vp[0], st.vp[1], st.vp[2], st.vp[3], 0.0f, 1.0f };
+            VkRect2D rec_sc{ { (int32_t)st.sc[0], (int32_t)st.sc[1] }, { st.sc[2], st.sc[3] } };
             if (msi) {   // the engine's are at the sample grid (vk_eng_draw)
                 if (st.vp[2] > 0.0f && st.vp[3] > 0.0f) {
-                    vp.x = st.vp[0] / (float)sx; vp.y = st.vp[1] / (float)sy;
-                    vp.width = st.vp[2] / (float)sx; vp.height = st.vp[3] / (float)sy;
+                    rec_vp.x = st.vp[0] / (float)sx; rec_vp.y = st.vp[1] / (float)sy;
+                    rec_vp.width = st.vp[2] / (float)sx; rec_vp.height = st.vp[3] / (float)sy;
                 } else {
-                    vp.x = vp.y = 0.0f; vp.width = (float)rw; vp.height = (float)rh;
+                    rec_vp.x = rec_vp.y = 0.0f; rec_vp.width = (float)rec_rw; rec_vp.height = (float)rec_rh;
                 }
-                const uint32_t x0 = std::min(st.sc[0] / sx, rw), y0 = std::min(st.sc[1] / sy, rh);
-                const uint32_t x1 = std::min((st.sc[0] + st.sc[2] + sx - 1) / sx, rw);
-                const uint32_t y1 = std::min((st.sc[1] + st.sc[3] + sy - 1) / sy, rh);
+                const uint32_t x0 = std::min(st.sc[0] / sx, rec_rw), y0 = std::min(st.sc[1] / sy, rec_rh);
+                const uint32_t x1 = std::min((st.sc[0] + st.sc[2] + sx - 1) / sx, rec_rw);
+                const uint32_t y1 = std::min((st.sc[1] + st.sc[3] + sy - 1) / sy, rec_rh);
+                rec_sc = { { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
+            }
+            VkViewport vp = rec_vp;
+            VkRect2D sc = rec_sc;
+            if (rw != rec_rw || rh != rec_rh) {
+                const float fx = (float)rw / (float)rec_rw;
+                const float fy = (float)rh / (float)rec_rh;
+                vp.x *= fx; vp.y *= fy; vp.width *= fx; vp.height *= fy;
+                const uint32_t x0 = std::min((uint32_t)std::lround(rec_sc.offset.x * fx), rw);
+                const uint32_t y0 = std::min((uint32_t)std::lround(rec_sc.offset.y * fy), rh);
+                const uint32_t x1 = std::min((uint32_t)std::lround((rec_sc.offset.x + (int32_t)rec_sc.extent.width) * fx), rw);
+                const uint32_t y1 = std::min((uint32_t)std::lround((rec_sc.offset.y + (int32_t)rec_sc.extent.height) * fy), rh);
                 sc = { { (int32_t)x0, (int32_t)y0 }, { x1 > x0 ? x1 - x0 : 0, y1 > y0 ? y1 - y0 : 0 } };
             }
             // dont_care_loads(): a draw that begins its pass (open_ is the pass it
-            // joins) and overwrites every sample of its one target.
+            // joins) and overwrites every sample of its one target (checked at recorded dims).
             if (live && dont_care_ && !inst && !(draw == blend_draw_ && !blend_cmds_.empty()) && !open_.cb) {
                 const bool pf = is_per_frame(draw);
                 std::string why;
@@ -2836,10 +2904,12 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 else if ((st.aa & 0x11u) == 0x11u) why = "alpha to coverage";
                 else if (msi && ((st.aa >> 16) & ((1u << (sx * sy)) - 1u)) != (1u << (sx * sy)) - 1u) why = "sample mask";
                 else if (ps_may_drop(st.pipe)) why = "the fragment program may drop samples";
-                else if (sc.offset.x > 0 || sc.offset.y > 0 || (uint32_t)sc.offset.x + sc.extent.width < rw ||
-                         (uint32_t)sc.offset.y + sc.extent.height < rh)
+                else if (rec_sc.offset.x > 0 || rec_sc.offset.y > 0 || (uint32_t)rec_sc.offset.x + rec_sc.extent.width < rec_rw ||
+                         (uint32_t)rec_sc.offset.y + rec_sc.extent.height < rec_rh)
                     why = "scissor";
-                else if (!(vp.x <= 0.0f && vp.y <= 0.0f && vp.x + vp.width >= (float)rw && vp.y + vp.height >= (float)rh)) why = "viewport";
+                else if (!(rec_vp.x <= 0.0f && rec_vp.y <= 0.0f && rec_vp.x + rec_vp.width >= (float)rec_rw &&
+                           rec_vp.y + rec_vp.height >= (float)rec_rh))
+                    why = "viewport";
                 else {
                     const Obj& tg = objs_[st.targets[0]];
                     for (uint32_t u = 0; u < 16 && why.empty(); u++) {
@@ -2847,7 +2917,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                         const Image* im = image_of(st.tex.unit[u].handle);
                         if (im && im->img && (im->img == tg.im.img || im->img == tg.ms.img)) why = "samples its target";
                     }
-                    if (why.empty()) overwrite_full(st.pipe, p + 16, nv, stride, ni, st.vs, st.vs_n, vp, rw, rh, why);
+                    if (why.empty()) overwrite_full(st.pipe, p + 16, nv, stride, ni, st.vs, st.vs_n, rec_vp, rec_rw, rec_rh, why);
                 }
                 if (!(pf && !fixed)) {
                     if (why.empty()) {
