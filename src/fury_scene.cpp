@@ -431,14 +431,10 @@ bool FuryScene::prepare(Player& player, bool fx, std::string& err)
     std::vector<Player::Carry> carry;
     if (eff_.glow) carry.push_back({ glow_from, glow_to });
     if (eff_.bloom && !history_skipped_) carry.push_back({ hist, hist_prev });
-    // The strip runs (the backdrop's and the start effect's alternatives, found
-    // by shape in parse_alts): each one render pass where Player's rule holds
-    // (Player::merge_runs, checked draw by draw as the frame is built).
-    std::vector<Player::Segment> runs;
-    if (merge_strips_)
-        for (const Alts* a : { &bd_, &st_ })
-            if (a->strips.draw) runs.push_back({ a->strips.draw, a->strips.draw + kFxStrips - 1 });
-    player.merge_runs(runs);
+    // Generalised pass merging (Player::merge_passes): consecutive draws sharing
+    // compatible attachments/state (including the strip runs) coalesce into one
+    // render pass; merge_strips(false) disables pass merging for A/B verification.
+    player.merge_passes(merge_strips_);
     // The per-frame draws whose vertices and vertex constants this scene never
     // writes (their fragment constants only: the trail's fc2, the gate's, the
     // resolve's): Player::dont_care_loads may prove them from the recording, and
