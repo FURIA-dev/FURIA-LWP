@@ -450,6 +450,129 @@ static bool has_stencil(VkFormat f)
 
 static const uint32_t kTextureBinding = 16, kSamplerBinding = 48;   // rsx_shader_spirv.h
 
+static void img_barrier(VkCommandBuffer c, VkImage img, VkImageAspectFlags aspect,
+                        uint32_t base_mip, uint32_t mip_cnt,
+                        VkImageLayout old_l, VkImageLayout new_l,
+                        VkPipelineStageFlags src_st, VkAccessFlags src_ac,
+                        VkPipelineStageFlags dst_st, VkAccessFlags dst_ac)
+{
+    VkImageMemoryBarrier ib{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+    ib.oldLayout = old_l;
+    ib.newLayout = new_l;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = img;
+    ib.subresourceRange = { aspect, base_mip, mip_cnt, 0, 1 };
+    ib.srcAccessMask = src_ac;
+    ib.dstAccessMask = dst_ac;
+    vkCmdPipelineBarrier(c, src_st, dst_st, 0, 0, nullptr, 0, nullptr, 1, &ib);
+}
+
+static VkImageLayout rest_layout_of(VkImageAspectFlags aspect)
+{
+    return (aspect & VK_IMAGE_ASPECT_DEPTH_BIT)
+               ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+               : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+// A whole-subresource colour clear of im (its own mip: base_mip), from and back
+// to its resting layout; the old contents are discarded (all overwritten).
+static void clear_color_image(VkCommandBuffer c, const Image& im, const VkClearColorValue& v)
+{
+    const VkPipelineStageFlags st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip, 1, 0, 1 };
+    img_barrier(c, im.img, VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                st, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdClearColorImage(c, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &r);
+    img_barrier(c, im.img, VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                st, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
+// ca_mip: each colour attachment's mip (a target drawn into a texture's mip).
+static void begin_render_barriers(VkCommandBuffer c,
+                                  uint32_t nca, const VkImage* ca_img, const uint32_t* ca_mip,
+                                  const VkRenderingAttachmentInfo* ca,
+                                  bool with_depth, VkImage da_img, VkImageAspectFlags da_aspect,
+                                  const VkRenderingAttachmentInfo& da)
+{
+    VkImageMemoryBarrier bs[5];
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i < nca; i++) {
+        VkImageMemoryBarrier& b = bs[nb++];
+        b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        b.oldLayout = ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD
+                          ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                          : VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = ca_img[i];
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, ca_mip[i], 1, 0, 1 };
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    if (with_depth && da_img) {
+        VkImageMemoryBarrier& b = bs[nb++];
+        b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        b.oldLayout = da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD
+                          ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                          : VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = da_img;
+        b.subresourceRange = { da_aspect, 0, 1, 0, 1 };
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    if (!nb) return;
+    const VkPipelineStageFlags src_st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                        (with_depth ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0u);
+    const VkPipelineStageFlags dst_st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                        (with_depth ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0u);
+    vkCmdPipelineBarrier(c, src_st, dst_st, 0, 0, nullptr, 0, nullptr, nb, bs);
+}
+
+static void end_render_barriers(VkCommandBuffer c,
+                                uint32_t nca, const VkImage* ca_img, const uint32_t* ca_mip,
+                                bool with_depth, VkImage da_img, VkImageAspectFlags da_aspect)
+{
+    VkImageMemoryBarrier bs[5];
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i < nca; i++) {
+        VkImageMemoryBarrier& b = bs[nb++];
+        b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = ca_img[i];
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, ca_mip[i], 1, 0, 1 };
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    if (with_depth && da_img) {
+        VkImageMemoryBarrier& b = bs[nb++];
+        b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = da_img;
+        b.subresourceRange = { da_aspect, 0, 1, 0, 1 };
+        b.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    if (!nb) return;
+    const VkPipelineStageFlags src_st = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                        (with_depth ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0u);
+    const VkPipelineStageFlags dst_st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                        (with_depth ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0u);
+    vkCmdPipelineBarrier(c, src_st, dst_st, 0, 0, nullptr, 0, nullptr, nb, bs);
+}
+
 Player::~Player()
 {
     premake_join();   // its pipelines into the maps, destroyed below
@@ -593,7 +716,7 @@ bool Player::make_buffer(Buffer& bf, VkDeviceSize size, VkBufferUsageFlags usage
 }
 
 bool Player::make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t mips, bool target,
-                        VkSampleCountFlagBits samples)
+                        VkSampleCountFlagBits samples, bool allow_mutable)
 {
     const TimeAdd timed(time_on_, time_image_ms_, &time_images_);
     const bool depth = fmt == g.depth_format || (fmt == g.depth_only_format && fmt != VK_FORMAT_UNDEFINED);
@@ -601,8 +724,12 @@ bool Player::make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_
     ici.imageType = VK_IMAGE_TYPE_2D; ici.format = fmt; ici.extent = { w, h, 1 };
     ici.mipLevels = mips; ici.arrayLayers = 1; ici.samples = samples;
     ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-    if (srgb_twin(fmt) != VK_FORMAT_UNDEFINED && samples == VK_SAMPLE_COUNT_1_BIT)
+    // Only set MUTABLE_FORMAT when an sRGB view actually aliases this image; omitting
+    // it preserves hardware lossless compression (DCC / UBWC).
+    const bool could = srgb_twin(fmt) != VK_FORMAT_UNDEFINED && samples == VK_SAMPLE_COUNT_1_BIT;   // main set it on all these
+    if (allow_mutable && could)
         ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;   // REC_SRGB_VIEW
+    (allow_mutable && could ? made_mutable_ : could ? made_fixed_srgb_ : made_fixed_)++;
     ici.usage = depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                         VK_IMAGE_USAGE_SAMPLED_BIT
               : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -635,14 +762,12 @@ bool Player::make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_
         zci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         vkCreateImageView(g.device, &zci, nullptr, &im.zview);
     }
-    // Everything lives in GENERAL; barrier() orders the passes.
-    VkImageMemoryBarrier ib{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    ib.image = im.img; ib.subresourceRange = vci.subresourceRange;
-    ib.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(g.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                         0, nullptr, 0, nullptr, 1, &ib);
+    // Canonical resting layout: SHADER_READ_ONLY_OPTIMAL (color) or DEPTH_STENCIL_READ_ONLY_OPTIMAL (depth).
+    img_barrier(g.cmd, im.img, im.aspect, 0, mips,
+                VK_IMAGE_LAYOUT_UNDEFINED, rest_layout_of(im.aspect),
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                VK_ACCESS_SHADER_READ_BIT);
     return true;
 }
 
@@ -660,11 +785,50 @@ VkDeviceSize Player::ring_alloc(VkDeviceSize bytes, VkDeviceSize align)
 void Player::copy_image(VkCommandBuffer c, const Image& from, const Image& to)
 {
     if (from.img == to.img && from.base_mip == to.base_mip) return;
+    const VkPipelineStageFlags pre_st = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkImageMemoryBarrier pre[2]{};
+    pre[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[0].oldLayout = rest_layout_of(from.aspect);
+    pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    pre[0].srcQueueFamilyIndex = pre[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[0].image = from.img;
+    pre[0].subresourceRange = { from.aspect, from.base_mip, 1, 0, 1 };
+    pre[0].srcAccessMask = 0;
+    pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+
+    // The whole destination mip written (its old contents discarded) only where the sizes match.
+    const bool whole = from.w == to.w && from.h == to.h;
+    pre[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    pre[1].oldLayout = whole ? VK_IMAGE_LAYOUT_UNDEFINED : rest_layout_of(to.aspect);
+    pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pre[1].srcQueueFamilyIndex = pre[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre[1].image = to.img;
+    pre[1].subresourceRange = { to.aspect, to.base_mip, 1, 0, 1 };
+    pre[1].srcAccessMask = 0;
+    pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(c, pre_st, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre);
+
     VkImageCopy r{};
-    r.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, from.base_mip, 0, 1 };
-    r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, to.base_mip, 0, 1 };
+    r.srcSubresource = { from.aspect, from.base_mip, 0, 1 };
+    r.dstSubresource = { to.aspect, to.base_mip, 0, 1 };
     r.extent = { from.w, from.h, 1 };
-    vkCmdCopyImage(c, from.img, VK_IMAGE_LAYOUT_GENERAL, to.img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    vkCmdCopyImage(c, from.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+
+    VkImageMemoryBarrier post[2]{};
+    post[0] = pre[0];
+    post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    post[0].newLayout = rest_layout_of(from.aspect);
+    post[0].srcAccessMask = 0;
+    post[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    post[1] = pre[1];
+    post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    post[1].newLayout = rest_layout_of(to.aspect);
+    post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, pre_st, 0, 0, nullptr, 0, nullptr, 2, post);
 }
 
 bool Player::adopt_targets(const Player& old, std::string& err)
@@ -692,7 +856,6 @@ bool Player::adopt_targets(const Player& old, std::string& err)
         copy_image(g.cmd, from.im, to.im);
         if (to.ms.img) copy_image(g.cmd, from.ms, to.ms);
     }
-    barrier(g.cmd);
     g.submit_wait();
     if (read_buf_.map && read_buf_.size) memcpy(read_buf_.map, old.read_buf_.map, (size_t)read_buf_.size);
     return true;
@@ -702,10 +865,18 @@ void Player::barrier(VkCommandBuffer c)
 {
     if (!c) c = cmd_;
     VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                         1, &mb, 0, nullptr, 0, nullptr);
+    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    vkCmdPipelineBarrier(c,
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
 }
 
 // A colour clear held for the next pass's LOAD_OP_CLEAR (live), recorded as a
@@ -718,14 +889,11 @@ void Player::flush_clear(Obj& ob, VkCommandBuffer c, const char* why, uint32_t a
         clears_flushed_++;
         clears_flushed_list_ += (clears_flushed_list_.empty() ? "" : ", ") + std::string(why) + " " + std::to_string(at);
     }
-    const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, ob.im.base_mip, 1, 0, 1 };   // its own mip (an alias)
-    vkCmdClearColorImage(c, ob.im.img, VK_IMAGE_LAYOUT_GENERAL, &ob.clear_val, 1, &r);
+    clear_color_image(c, ob.im, ob.clear_val);   // its own mip (an alias)
     if (ob.ms.img) {
-        const VkImageSubresourceRange rm{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-        vkCmdClearColorImage(c, ob.ms.img, VK_IMAGE_LAYOUT_GENERAL, &ob.clear_val, 1, &rm);
+        clear_color_image(c, ob.ms, ob.clear_val);
         ob.ms_state = MS_SYNC;
     }
-    barrier(c);
 }
 
 void Player::upload(Image& im, uint32_t mip, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -736,13 +904,24 @@ void Player::upload(Image& im, uint32_t mip, uint32_t x, uint32_t y, uint32_t w,
     const uint32_t tight = units * bpp;
     const VkDeviceSize at = ring_alloc((VkDeviceSize)tight * nrows, 16);
     for (uint32_t r = 0; r < nrows; r++) memcpy(ring_.map + at + (size_t)r * tight, rows + (size_t)r * row_bytes, tight);
+    const bool full = (x == 0 && y == 0 && w == std::max(1u, im.w >> mip) && h == std::max(1u, im.h >> mip));
+    const VkImageLayout rl = rest_layout_of(im.aspect);
+    img_barrier(g.cmd, im.img, im.aspect, im.base_mip + mip, 1,
+                full ? VK_IMAGE_LAYOUT_UNDEFINED : rl, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
     VkBufferImageCopy c{};
     c.bufferOffset = at;
     c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip + mip, 0, 1 };
     c.imageOffset = { (int32_t)x, (int32_t)y, 0 };
     c.imageExtent = { w, h, 1 };
-    vkCmdCopyBufferToImage(g.cmd, ring_.buf, im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-    barrier(g.cmd);
+    vkCmdCopyBufferToImage(g.cmd, ring_.buf, im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    img_barrier(g.cmd, im.img, im.aspect, im.base_mip + mip, 1,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, rl,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
 }
 
 // A bias as a host sampler can take it, within the device's maxSamplerLodBias
@@ -1168,13 +1347,16 @@ void Player::ms_run(uint32_t op, Obj& o)
     VkDescriptorSetAllocateInfo dai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dai.descriptorPool = dpool_; dai.descriptorSetCount = 1; dai.pSetLayouts = &dsl_;
     if (vkAllocateDescriptorSets(g.device, &dai, &set) != VK_SUCCESS) { fprintf(stderr, "player: descriptor pool\n"); return; }
-    VkDescriptorImageInfo ii{ VK_NULL_HANDLE, depth ? src.zview : src.view, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo ii{ VK_NULL_HANDLE, depth ? src.zview : src.view,
+                              depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkWriteDescriptorSet wr{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
     wr.dstSet = set; wr.dstBinding = kTextureBinding; wr.descriptorCount = 1;
     wr.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; wr.pImageInfo = &ii;
     vkUpdateDescriptorSets(g.device, 1, &wr, 0, nullptr);
     VkRenderingAttachmentInfo ca{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-    ca.imageView = dst.view; ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ca.imageView = dst.view;
+    ca.imageLayout = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     // A colour conversion overwrites every sample of dst (a full-image
     // triangle, no blend, mask RGBA, the program a plain Load with no discard;
     // to the twin shaded per sample): its old contents are never read, so not
@@ -1186,7 +1368,12 @@ void Player::ms_run(uint32_t op, Obj& o)
     ri.renderArea = { { 0, 0 }, { dst.w, dst.h } };
     ri.layerCount = 1; ri.colorAttachmentCount = depth ? 0 : 1; ri.pColorAttachments = &ca;
     ri.pDepthAttachment = depth ? &ca : nullptr;
-    barrier();
+    if (depth) {
+        begin_render_barriers(cmd_, 0, nullptr, nullptr, nullptr, true, dst.img, dst.aspect, ca);
+    } else {
+        const VkImage cimg = dst.img;
+        begin_render_barriers(cmd_, 1, &cimg, &dst.base_mip, &ca, false, VK_NULL_HANDLE, 0, ca);
+    }
     vkCmdBeginRendering(cmd_, &ri);
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
@@ -1196,7 +1383,12 @@ void Player::ms_run(uint32_t op, Obj& o)
     vkCmdSetScissor(cmd_, 0, 1, &sc);
     vkCmdDraw(cmd_, 3, 1, 0, 0);
     vkCmdEndRendering(cmd_);
-    barrier();
+    if (depth) {
+        end_render_barriers(cmd_, 0, nullptr, nullptr, true, dst.img, dst.aspect);
+    } else {
+        const VkImage cimg = dst.img;
+        end_render_barriers(cmd_, 1, &cimg, &dst.base_mip, false, VK_NULL_HANDLE, 0);
+    }
     o.ms_state = MS_SYNC;
 }
 
@@ -1465,10 +1657,19 @@ bool Player::readback(const Image& im, const std::string& path)
     mem_what_ = "readback (verification)"; mem_obj_ = 0;
     if (!make_buffer(b, (VkDeviceSize)im.w * im.h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return false;
     g.begin();
+    img_barrier(g.cmd, im.img, VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip, 1,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     VkBufferImageCopy c{};
     c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip, 0, 1 };
     c.imageExtent = { im.w, im.h, 1 };
-    vkCmdCopyImageToBuffer(g.cmd, im.img, VK_IMAGE_LAYOUT_GENERAL, b.buf, 1, &c);
+    vkCmdCopyImageToBuffer(g.cmd, im.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.buf, 1, &c);
+    img_barrier(g.cmd, im.img, VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip, 1,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
     g.submit_wait();
     FILE* f = fopen(path.c_str(), "wb");
     if (f) {
@@ -1767,6 +1968,7 @@ void Player::record_instanced()
     vkResetCommandPool(g.device, inst_pool_, 0);   // keeps its memory: re-recorded into the same
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(inst_cmd_, &bi);
+    begin_render_barriers(inst_cmd_, s.nca, s.ca_img, s.ca_mip, s.ca, s.depth, s.da_img, s.da_aspect, s.da);
     VkRenderingInfo ri{ VK_STRUCTURE_TYPE_RENDERING_INFO };
     ri.renderArea = s.area; ri.layerCount = 1;
     ri.colorAttachmentCount = s.nca; ri.pColorAttachments = s.ca;
@@ -1786,7 +1988,7 @@ void Player::record_instanced()
     inst_n_ = std::min(inst_count_[inst_a_], inst_count_[inst_b_]);
     vkCmdDrawIndexed(inst_cmd_, 6, inst_n_, 0, 0, 0);
     vkCmdEndRendering(inst_cmd_);
-    barrier(inst_cmd_);
+    end_render_barriers(inst_cmd_, s.nca, s.ca_img, s.ca_mip, s.depth, s.da_img, s.da_aspect);
     vkEndCommandBuffer(inst_cmd_);
 }
 
@@ -1990,18 +2192,25 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
         }
         mem_what_ = "reads: exposure rectangles (host)"; mem_obj_ = 0;
         if (ok && !make_buffer(read_buf_, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) { err = "read buffer"; ok = false; }
-        if (ok)
-            for (size_t i = 0; i < rcopy.size(); i++)
-                vkCmdCopyImageToBuffer(end, rimg[i]->img, VK_IMAGE_LAYOUT_GENERAL, read_buf_.buf, 1, &rcopy[i]);
-    }
-    if (!rcopy.empty()) {
-        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(end, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &mb, 0, nullptr, 0, nullptr);
-    } else if (!carry.empty()) {
-        barrier(end);
+        if (ok) {
+            for (size_t i = 0; i < rcopy.size(); i++) {
+                img_barrier(end, rimg[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, rimg[i]->base_mip, 1,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                vkCmdCopyImageToBuffer(end, rimg[i]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read_buf_.buf, 1, &rcopy[i]);
+                img_barrier(end, rimg[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, rimg[i]->base_mip, 1,
+                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            }
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(end, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
     }
     for (VkCommandBuffer c : cbs) vkEndCommandBuffer(c);
     for (VkCommandBuffer c : bcbs) vkEndCommandBuffer(c);
@@ -2014,9 +2223,18 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
     vkCmdCopyBuffer(g.cmd, stage_.buf, static_.buf, 1, &c);
     for (const Carry& k : carry) copy_image(g.cmd, *image_of(k.to), *image_of(k.from));
     if (!rcopy.empty()) {
-        barrier(g.cmd);
-        for (size_t i = 0; i < rcopy.size(); i++)
-            vkCmdCopyImageToBuffer(g.cmd, rimg[i]->img, VK_IMAGE_LAYOUT_GENERAL, read_buf_.buf, 1, &rcopy[i]);
+        for (size_t i = 0; i < rcopy.size(); i++) {
+            img_barrier(g.cmd, rimg[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, rimg[i]->base_mip, 1,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            vkCmdCopyImageToBuffer(g.cmd, rimg[i]->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, read_buf_.buf, 1, &rcopy[i]);
+            img_barrier(g.cmd, rimg[i]->img, VK_IMAGE_ASPECT_COLOR_BIT, rimg[i]->base_mip, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        }
     }
     g.submit_wait();
     if (time_on_) time_stage("player: prepare: carries, reads, static upload submitted and waited");
@@ -2074,7 +2292,10 @@ bool Player::make_set(VkBuffer buf, VkDeviceSize vsat, uint32_t vs_n, VkDeviceSi
     for (uint32_t u = 0; u < 16; u++) {
         const Image* im = (tex.mask >> u & 1) ? image_of(tex.unit[u].handle) : nullptr;
         auto v = objs_.find(tex.unit[u].handle);
-        ii[u] = { VK_NULL_HANDLE, im ? v->second.im.view : dummy_.view, VK_IMAGE_LAYOUT_GENERAL };
+        const VkImageLayout il = (im && (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))
+                                     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                     : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        ii[u] = { VK_NULL_HANDLE, im ? v->second.im.view : dummy_.view, il };
         rec_unit def{}; def.wrap_s = def.wrap_t = def.wrap_r = 3;
         si[u] = { sampler(im ? tex.unit[u] : def), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
     }
@@ -2130,11 +2351,16 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
     std::set<uint32_t> copy_dst_rt;
     std::string alias_list, alias_refused;   // the alias note
     uint32_t aliased_copies = 0;
+    // Images aliased by REC_SRGB_VIEW: only these need VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT.
+    std::unordered_map<uint32_t, bool> srgb_viewed;
+    made_mutable_ = made_fixed_srgb_ = made_fixed_ = 0;   // the format note: this build's images
     {
         uint32_t pipe = 0, depth = 0, draw = 0, targets[4] = {}, ntargets = 0, gx = 1, gy = 1;
         std::unordered_map<uint32_t, bool> read;   // sampled, copied, viewed: through shows to the source
         std::unordered_map<uint32_t, uint32_t> owner;   // view -> the object it shows
         std::unordered_map<uint32_t, uint32_t> shows;   // view, sRGB view, snapshot -> its source
+        std::vector<uint32_t> srgb_srcs;
+        std::unordered_map<uint32_t, uint32_t> view_src;   // surface / sRGB view -> what it shows
         rec_textures tex{}, bound{};
         for (size_t o = 8; o + 8 <= rec_.size();) {
             uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
@@ -2156,6 +2382,9 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             if (op == REC_TARGET_CREATE) { tgt_meta[w[0]] = { w[1], w[2], w[3], w[4], false, false }; tgt_made[w[0]]++; }
             if (op == REC_COPY_TARGET) copy_recs.push_back({ w[0], w[1], w[2], w[3], w[4], draw, o });
             if (op == REC_COLOR_SNAPSHOT && tgt_meta.count(w[1])) tgt_meta[w[1]].snapped = true;
+            // A view shows its image; a snapshot is an image of its own (REC_SRGB_VIEW's owner).
+            if (op == REC_SURFACE_VIEW || op == REC_SRGB_VIEW) view_src[w[0]] = w[1];
+            if (op == REC_SRGB_VIEW) srgb_srcs.push_back(w[1]);
             if (live) {
                 if (op == REC_SURFACE_VIEW || op == REC_SRGB_VIEW || op == REC_COLOR_SNAPSHOT) { shows[w[0]] = w[1]; read[w[1]] = true; }
                 if (op == REC_BIND_TEXTURES) memcpy(&bound, &rec_[o + 8], sizeof bound);
@@ -2198,6 +2427,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 if (r.rs[RS_DEPTH_TEST] || r.rs[RS_STENCIL]) depth_used[depth] = true;
             }
             o += 8 + bytes;
+        }
+        for (uint32_t h : srgb_srcs) {
+            for (int k = 0; k < 8 && view_src.count(h); k++) h = view_src[h];
+            srgb_viewed[h] = true;
         }
         std::vector<uint32_t> ids;
         for (const auto& kv : needed) ids.push_back(kv.first);
@@ -2346,8 +2579,16 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
     size_t seg_at = 0;   // the next segment to start
     // merge_passes() (live): open_, the pass a draw left open (cb null: none);
     // prev_, the last plain draw's pass while only state followed it.
-    struct PassKey { VkCommandBuffer cb = VK_NULL_HANDLE; uint32_t targets[4]{}, ntargets = 0, depth = 0, msi = 0, rw = 0, rh = 0;
-                     bool with_depth = false; uint32_t first = 0, last = 0; };
+    // ca_img / ca_mip, da_img: the open pass's attachments (end_render_barriers).
+    struct PassKey {
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        uint32_t targets[4]{}, ntargets = 0, depth = 0, msi = 0, rw = 0, rh = 0;
+        VkImage ca_img[4]{}, da_img = VK_NULL_HANDLE;
+        uint32_t ca_mip[4]{};
+        VkImageAspectFlags da_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+        bool with_depth = false;
+        uint32_t first = 0, last = 0;
+    };
     PassKey open_, prev_;
     uint32_t merged_saved = 0, merged_runs = 0, would_n = 0;
     std::string merged_list, would_list;
@@ -2482,7 +2723,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
     auto close_pass = [&]() {
         if (!open_.cb) return;
         vkCmdEndRendering(open_.cb);
-        barrier(open_.cb);
+        end_render_barriers(open_.cb, open_.ntargets, open_.ca_img, open_.ca_mip, open_.with_depth, open_.da_img, open_.da_aspect);
         if (open_.last > open_.first) {
             merged_saved += open_.last - open_.first;
             merged_runs++;
@@ -2548,7 +2789,9 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         const TexMeta& tm = tex_meta[dst_id];
         Obj& ob = objs_[dst_id]; ob.kind = 1;
         mem_what_ = "texture (mip-aliased RT)"; mem_obj_ = dst_id;
-        if (!make_image(ob.im, be_format(tm.fmt), tm.w, tm.h, tm.mips, true)) {
+        bool srgb = srgb_viewed.count(dst_id) > 0;   // an sRGB view of it, or of a target in its mips
+        for (const auto& kv : mip_alias) srgb |= kv.second.first == dst_id && srgb_viewed.count(kv.first);
+        if (!make_image(ob.im, be_format(tm.fmt), tm.w, tm.h, tm.mips, true, VK_SAMPLE_COUNT_1_BIT, srgb)) {
             err = "mip-aliased texture"; return false;
         }
         vkDestroyImageView(g.device, ob.im.view, nullptr);
@@ -2585,7 +2828,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             if (!make(w[0]) || copy_dst_rt.count(w[0])) break;   // already pre-created for mip-aliasing
             Obj& ob = objs_[w[0]]; ob.kind = 1;
             mem_what_ = "texture"; mem_obj_ = w[0];
-            if (!make_image(ob.im, be_format(w[1]), w[2], w[3], w[4] ? w[4] : 1, false)) { err = "texture"; return false; }
+            if (!make_image(ob.im, be_format(w[1]), w[2], w[3], w[4] ? w[4] : 1, false,
+                            VK_SAMPLE_COUNT_1_BIT, srgb_viewed.count(w[0]) > 0)) { err = "texture"; return false; }
             // The crossbar is the view's (the port's vk_remap): sel = outputs A, R, G, B.
             vkDestroyImageView(g.device, ob.im.view, nullptr);
             VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -2616,21 +2860,28 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, 1 };
                 vkCreateImageView(g.device, &vci, nullptr, &ob.im.view);
                 // As a target of its own: created holding zero (no seed, proven above).
-                const VkClearColorValue zero{};
-                const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, 1 };
-                vkCmdClearColorImage(g.cmd, par.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
-                barrier(g.cmd);
+                clear_color_image(g.cmd, ob.im, VkClearColorValue{});
                 break;
             }
             Obj& ob = objs_[w[0]]; ob.kind = 2;
             mem_what_ = "target"; mem_obj_ = w[0];
-            if (!make_image(ob.im, be_format(w[1]), w[2], w[3], 1, true)) { err = "target"; return false; }
+            if (!make_image(ob.im, be_format(w[1]), w[2], w[3], 1, true,
+                            VK_SAMPLE_COUNT_1_BIT, srgb_viewed.count(w[0]) > 0)) { err = "target"; return false; }
             if (w[4]) upload(ob.im, 0, 0, 0, w[2], w[3], p + 24, w[4]);
             else {
                 const VkClearColorValue zero{};
                 const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                vkCmdClearColorImage(g.cmd, ob.im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
-                barrier(g.cmd);
+                img_barrier(g.cmd, ob.im.img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                vkCmdClearColorImage(g.cmd, ob.im.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &r);
+                img_barrier(g.cmd, ob.im.img, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
             }
             break;
         }
@@ -2697,7 +2948,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 const Image& t = objs_[w[1]].im;
                 Obj& ob = objs_[w[0]]; ob.kind = 1;
                 mem_what_ = "snapshot (skipped draws only)"; mem_obj_ = w[0];
-                make_image(ob.im, t.fmt, t.w, t.h, 1, false);
+                make_image(ob.im, t.fmt, t.w, t.h, 1, false, VK_SAMPLE_COUNT_1_BIT, srgb_viewed.count(w[0]) > 0);
                 break;
             }
             flush_clear(objs_[w[1]], cmd_, "snapshot at", draw);
@@ -2705,12 +2956,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             const Image& t = objs_[w[1]].im;
             Obj& ob = objs_[w[0]]; ob.kind = 1;
             if (mem_on_) { char b[48]; snprintf(b, sizeof b, "snapshot of %#x", w[1]); mem_what_ = b; mem_obj_ = w[0]; mem_used(w[1]); }
-            make_image(ob.im, t.fmt, t.w, t.h, 1, false);
-            VkImageCopy c{};
-            c.srcSubresource = c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            c.extent = { t.w, t.h, 1 };
-            vkCmdCopyImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, ob.im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-            barrier();
+            make_image(ob.im, t.fmt, t.w, t.h, 1, false, VK_SAMPLE_COUNT_1_BIT, srgb_viewed.count(w[0]) > 0);
+            copy_image(cmd_, t, ob.im);
             break;
         }
         case REC_COPY_TARGET: {
@@ -2729,12 +2976,32 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             flush_clear(objs_[w[0]], cmd_, "copied into at", draw);   // the copy lands on the cleared image
             ms_to_grid(target_of(w[2]));
             const Image& t = objs_[w[2]].im;
+            const Image& dst = objs_[w[0]].im;
+            const VkPipelineStageFlags st_all = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                VK_PIPELINE_STAGE_TRANSFER_BIT;
+            const bool full_dst = w[3] == std::max(1u, dst.w >> w[1]) && w[4] == std::max(1u, dst.h >> w[1]);
+            if (t.img == dst.img && t.base_mip == w[1]) { err = "draw " + std::to_string(draw) + ": a copy onto its own mip"; return false; }
+            img_barrier(cmd_, t.img, VK_IMAGE_ASPECT_COLOR_BIT, t.base_mip, 1,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        st_all, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            img_barrier(cmd_, dst.img, VK_IMAGE_ASPECT_COLOR_BIT, w[1], 1,
+                        full_dst ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        st_all, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             VkImageCopy c{};
             c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, t.base_mip, 0, 1 };
             c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, w[1], 0, 1 };
             c.extent = { w[3], w[4], 1 };
-            vkCmdCopyImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, objs_[w[0]].im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
-            barrier();
+            vkCmdCopyImage(cmd_, t.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+            img_barrier(cmd_, t.img, VK_IMAGE_ASPECT_COLOR_BIT, t.base_mip, 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, st_all,
+                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+            img_barrier(cmd_, dst.img, VK_IMAGE_ASPECT_COLOR_BIT, w[1], 1,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                        st_all, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
             if (live && draw <= last_draw) written_.push_back(w[0]);
             break;
         }
@@ -2774,18 +3041,30 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             if (!a) break;
             Obj& zo = objs_[w[0]];
             const VkImageSubresourceRange r{ a, 0, 1, 0, 1 };
+            auto clear_ds_img = [&](const Image& di) {
+                const bool full_asp = (a == di.aspect);
+                const VkPipelineStageFlags ds_st = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+                img_barrier(cmd_, di.img, di.aspect, 0, 1,
+                            full_asp ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            ds_st, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                vkCmdClearDepthStencilImage(cmd_, di.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &r);
+                img_barrier(cmd_, di.img, di.aspect, 0, 1,
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                            ds_st, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            };
             if (!t.img) {   // its twin alone: cleared there, nothing else holds it
-                vkCmdClearDepthStencilImage(cmd_, zo.ms.img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
-                barrier();
+                clear_ds_img(zo.ms);
                 break;
             }
             if (!(a & VK_IMAGE_ASPECT_DEPTH_BIT)) ms_to_grid(&zo);   // stencil alone: depth from the newer image
-            vkCmdClearDepthStencilImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+            clear_ds_img(t);
             if (zo.ms.img) {   // a twin: both cleared
-                vkCmdClearDepthStencilImage(cmd_, zo.ms.img, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &r);
+                clear_ds_img(zo.ms);
                 zo.ms_state = MS_SYNC;
             }
-            barrier();
             break;
         }
         case REC_BIND_TARGETS:
@@ -3002,12 +3281,16 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 } else ms_to_grid(&objs_[st.depth]);
             }
             VkRenderingAttachmentInfo ca[4]{};
+            VkImage ca_img[4]{};
+            uint32_t ca_mip[4]{};
             for (uint32_t i = 0; i < st.ntargets; i++) {
                 Obj& ob = objs_[st.targets[i]];
+                const Image& ai = msi ? ob.ms : ob.im;
                 ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-                ca[i].imageView = msi ? ob.ms.view : ob.im.view;
-                ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ca[i].imageView = ai.view;
+                ca[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                ca_img[i] = ai.img; ca_mip[i] = ai.base_mip;
                 if (ob.pending_clear) {   // held above only where it folds
                     ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
                     ca[i].clearValue.color = ob.clear_val;
@@ -3021,10 +3304,27 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 }
             }
             VkRenderingAttachmentInfo da{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+            VkImage da_img = VK_NULL_HANDLE;
+            VkImageAspectFlags da_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
             if (with_depth) {
-                da.imageView = msi ? objs_[st.depth].ms.view : objs_[st.depth].im.view;
-                da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                const Image& di = msi ? objs_[st.depth].ms : objs_[st.depth].im;
+                da.imageView = di.view;
+                da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
                 da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                da_img = di.img;
+                da_aspect = di.aspect;
+            }
+            // A texture that is an attachment of its own draw (the same mip of the
+            // same image) would be sampled in the attachment layout: GENERAL was
+            // the only layout that held both. No record does it; refused if one did.
+            for (uint32_t u = 0; u < 16; u++) {
+                if (!(st.tex.mask >> u & 1)) continue;
+                const Image* im = image_of(st.tex.unit[u].handle);
+                if (!im || !im->img) continue;
+                bool fb = im->img == da_img;
+                for (uint32_t i = 0; i < st.ntargets; i++)
+                    fb |= im->img == ca_img[i] && ca_mip[i] >= im->base_mip && ca_mip[i] < im->base_mip + im->mips;
+                if (fb) { err = "draw " + std::to_string(draw) + " samples its own attachment"; return false; }
             }
             VkRenderingInfo ri{ VK_STRUCTURE_TYPE_RENDERING_INFO };
             ri.renderArea = { { 0, 0 }, { rw, rh } };
@@ -3099,7 +3399,9 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 InstState& s = inst_st_;
                 s.pipe = pl; s.set = set;
                 memcpy(s.ca, ca, sizeof ca); s.nca = st.ntargets;
+                memcpy(s.ca_img, ca_img, sizeof ca_img); memcpy(s.ca_mip, ca_mip, sizeof ca_mip);
                 s.da = da; s.depth = with_depth; s.stencil = with_depth && has_stencil(dfmt);
+                s.da_img = da_img; s.da_aspect = da_aspect;
                 s.area = ri.renderArea; s.vp = vp; s.sc = sc; s.stencil_ref = st.stencil_ref;
                 memcpy(s.blend, st.blend, sizeof s.blend);
                 InstRecorded d;
@@ -3118,7 +3420,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 cmd_ = post_cmd_;
             } else {
                 auto record = [&](VkCommandBuffer c, const float blend[4], bool begin = true, bool end = true) {
-                    if (begin) vkCmdBeginRendering(c, &ri);
+                    if (begin) {
+                        begin_render_barriers(c, st.ntargets, ca_img, ca_mip, ca, with_depth, da_img, da_aspect, da);
+                        vkCmdBeginRendering(c, &ri);
+                    }
                     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
                     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set, 0, nullptr);
                     vkCmdSetViewport(c, 0, 1, &vp);
@@ -3134,7 +3439,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                     }
                     if (end) {
                         vkCmdEndRendering(c);
-                        barrier(c);
+                        end_render_barriers(c, st.ntargets, ca_img, ca_mip, with_depth, da_img, da_aspect);
                     }
                 };
                 if (live && draw == blend_draw_ && !blend_cmds_.empty()) {
@@ -3150,7 +3455,11 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 } else {
                     PassKey key;
                     key.cb = cmd_; key.ntargets = st.ntargets; key.depth = st.depth; key.with_depth = with_depth;
-                    for (uint32_t i = 0; i < st.ntargets; i++) key.targets[i] = st.targets[i];
+                    for (uint32_t i = 0; i < st.ntargets; i++) {
+                        key.targets[i] = st.targets[i];
+                        key.ca_img[i] = ca_img[i]; key.ca_mip[i] = ca_mip[i];
+                    }
+                    key.da_img = da_img; key.da_aspect = da_aspect;
                     key.msi = msi; key.rw = rw; key.rh = rh; key.first = key.last = draw;
                     const bool join = open_.cb != VK_NULL_HANDLE;   // the rule held at this draw's start
                     if (join && (open_.msi != msi || open_.rw != rw || open_.rh != rh || open_.cb != cmd_)) {
@@ -3211,6 +3520,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         fprintf(stderr, "player: targets drawn into a texture's mip (target -> texture mip): %zu (%s); copies removed: %u%s%s\n",
                 mip_alias.size(), alias_list.empty() ? "none" : alias_list.c_str(), aliased_copies,
                 alias_refused.empty() ? "" : "; not aliased: ", alias_refused.c_str());
+        fprintf(stderr, "player: images made with MUTABLE_FORMAT (an sRGB view of them): %u; without: %u (%u of them sRGB-viewable formats)\n",
+                made_mutable_, made_fixed_srgb_ + made_fixed_, made_fixed_srgb_);
     }
     if (!live) for (auto& kv : objs_) ms_to_grid(&kv.second);   // for the dumps
     g.submit_wait();

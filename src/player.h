@@ -423,6 +423,9 @@ private:
     struct InstState {
         VkPipeline pipe = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE;
         VkRenderingAttachmentInfo ca[4]{}, da{}; uint32_t nca = 0; bool depth = false, stencil = false;
+        VkImage ca_img[4]{}, da_img = VK_NULL_HANDLE;
+        uint32_t ca_mip[4]{};
+        VkImageAspectFlags da_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         VkRect2D area{}; VkViewport vp{}; VkRect2D sc{}; uint32_t stencil_ref = 0; float blend[4]{};
         bool has_b = false;
     } inst_st_;
@@ -451,13 +454,16 @@ private:
 
     bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, bool device_local = false);
     bool make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t mips, bool target,
-                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool allow_mutable = false);
     bool ms_twin(Obj& o, uint32_t sx, uint32_t sy);
     VkDeviceSize ring_alloc(VkDeviceSize bytes, VkDeviceSize align);
     void barrier(VkCommandBuffer c = VK_NULL_HANDLE);
     void flush_clear(Obj& ob, VkCommandBuffer c, const char* why = nullptr, uint32_t at = 0);
     uint32_t clears_flushed_ = 0;   // the clear note's real clears (build, live)
     std::string clears_flushed_list_;
+    // The format note: images made with MUTABLE_FORMAT, without it though sRGB-viewable
+    // (single-sampled, an sRGB twin format), and without it otherwise (since the last build).
+    uint32_t made_mutable_ = 0, made_fixed_srgb_ = 0, made_fixed_ = 0;
     bool build(uint32_t last_draw, bool live, const std::string& dump_inputs, const std::string& dump_final,
                std::string& err, const std::vector<uint32_t>& per_frame = {});
     void copy_image(VkCommandBuffer c, const Image& from, const Image& to);
