@@ -1,9 +1,11 @@
 #include "music.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
+#endif
 
 #include <cmath>
 #include <vector>
@@ -120,6 +122,7 @@ void FuryPcMusic::push(const float* x, size_t frames, unsigned channels, unsigne
     an_.feed(out.data(), out.size() / 2);
 }
 
+#ifdef _WIN32
 // ---- WASAPI loopback -------------------------------------------------------------
 static const CLSID kEnumerator = __uuidof(MMDeviceEnumerator);
 static const IID kIEnumerator = __uuidof(IMMDeviceEnumerator);
@@ -185,3 +188,4 @@ void LoopbackBands::bands(float dt, float out[16])
     else music_.silence();
     music_.bands(dt, out);
 }
+#endif
