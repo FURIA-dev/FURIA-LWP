@@ -345,6 +345,8 @@ private:
         int kind; Image im; uint32_t owner = 0;
         VkComponentMapping comps{};
         Image ms; uint32_t sx = 0, sy = 0; int ms_state = MS_GRID;
+        bool pending_clear = false;
+        VkClearColorValue clear_val{};
     };
     // p: by (ms_key << 1 | with_depth); ms_key as the backend's vk_eng_variant.
     struct Pipe { const uint8_t* rec = nullptr; std::vector<uint32_t> vs, ps;
@@ -448,6 +450,9 @@ private:
     bool ms_twin(Obj& o, uint32_t sx, uint32_t sy);
     VkDeviceSize ring_alloc(VkDeviceSize bytes, VkDeviceSize align);
     void barrier(VkCommandBuffer c = VK_NULL_HANDLE);
+    void flush_clear(Obj& ob, VkCommandBuffer c, const char* why = nullptr, uint32_t at = 0);
+    uint32_t clears_flushed_ = 0;   // the clear note's real clears (build, live)
+    std::string clears_flushed_list_;
     bool build(uint32_t last_draw, bool live, const std::string& dump_inputs, const std::string& dump_final,
                std::string& err, const std::vector<uint32_t>& per_frame = {});
     void copy_image(VkCommandBuffer c, const Image& from, const Image& to);
