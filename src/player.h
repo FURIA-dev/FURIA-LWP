@@ -416,6 +416,8 @@ private:
     struct InstState {
         VkPipeline pipe = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE;
         VkRenderingAttachmentInfo ca[4]{}, da{}; uint32_t nca = 0; bool depth = false, stencil = false;
+        VkImage ca_img[4]{}, da_img = VK_NULL_HANDLE;
+        VkImageAspectFlags da_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         VkRect2D area{}; VkViewport vp{}; VkRect2D sc{}; uint32_t stencil_ref = 0; float blend[4]{};
         bool has_b = false;
     } inst_st_;
@@ -442,7 +444,7 @@ private:
 
     bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, bool device_local = false);
     bool make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t mips, bool target,
-                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool allow_mutable = false);
     bool ms_twin(Obj& o, uint32_t sx, uint32_t sy);
     VkDeviceSize ring_alloc(VkDeviceSize bytes, VkDeviceSize align);
     void barrier(VkCommandBuffer c = VK_NULL_HANDLE);
