@@ -88,6 +88,7 @@ struct Image {
     VkImageView zview = VK_NULL_HANDLE;    // depth: its depth aspect alone, to sample
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, h = 0, mips = 1;
+    uint32_t base_mip = 0;                 // non-zero for zero-copy mip-slice target views
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 };
@@ -344,6 +345,8 @@ private:
         int kind; Image im; uint32_t owner = 0;
         VkComponentMapping comps{};
         Image ms; uint32_t sx = 0, sy = 0; int ms_state = MS_GRID;
+        uint32_t alias_parent = 0;   // non-zero: zero-copy 1-mip view into objs_[alias_parent].im.img
+        uint32_t alias_mip = 0;
     };
     // p: by (ms_key << 1 | with_depth); ms_key as the backend's vk_eng_variant.
     struct Pipe { const uint8_t* rec = nullptr; std::vector<uint32_t> vs, ps;
@@ -439,6 +442,8 @@ private:
     struct InstRecorded { const float* verts = nullptr; const uint32_t* idx = nullptr;
                           uint32_t nv = 0, stride = 0, ni = 0; int slot[6]{}; };
     bool inst_recorded(InstRecorded& d, std::string& err) const;
+    std::vector<Read> prep_reads_;
+    std::vector<Carry> prep_carry_;
 
     bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, bool device_local = false);
     bool make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t mips, bool target,

@@ -462,8 +462,11 @@ Player::~Player()
         if (im.mem) vkFreeMemory(g.device, im.mem, nullptr);
     };
     for (auto& kv : objs_) {
-        if (kv.second.kind == 3) vkDestroyImageView(g.device, kv.second.im.view, nullptr);
-        else free_image(kv.second.im);
+        if (kv.second.kind == 3 || kv.second.alias_parent != 0) {
+            if (kv.second.im.view) vkDestroyImageView(g.device, kv.second.im.view, nullptr);
+        } else {
+            free_image(kv.second.im);
+        }
         free_image(kv.second.ms);
     }
     free_image(dummy_);
@@ -620,7 +623,7 @@ bool Player::make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_
         r.fmt = fmt; r.w = w; r.h = h; r.mips = mips; r.samples = (uint32_t)samples;
         mem_.push_back(r);
     }
-    im.fmt = fmt; im.w = w; im.h = h; im.mips = mips; im.samples = samples;
+    im.fmt = fmt; im.w = w; im.h = h; im.mips = mips; im.base_mip = 0; im.samples = samples;
     im.aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(fmt) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)
                       : VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
@@ -656,8 +659,10 @@ VkDeviceSize Player::ring_alloc(VkDeviceSize bytes, VkDeviceSize align)
 
 void Player::copy_image(VkCommandBuffer c, const Image& from, const Image& to)
 {
+    if (from.img == to.img && from.base_mip == to.base_mip) return;
     VkImageCopy r{};
-    r.srcSubresource = r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    r.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, from.base_mip, 0, 1 };
+    r.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, to.base_mip, 0, 1 };
     r.extent = { from.w, from.h, 1 };
     vkCmdCopyImage(c, from.img, VK_IMAGE_LAYOUT_GENERAL, to.img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
 }
@@ -673,8 +678,8 @@ bool Player::adopt_targets(const Player& old, std::string& err)
     for (uint32_t id : ids) {
         auto a = objs_.find(id);
         auto b = old.objs_.find(id);
-        if (a == objs_.end() || a->second.kind != 2) continue;
-        if (b == old.objs_.end() || b->second.kind != 2) continue;   // never made there: as created
+        if (a == objs_.end() || a->second.kind != 2 || a->second.alias_parent != 0) continue;
+        if (b == old.objs_.end() || b->second.kind != 2 || b->second.alias_parent != 0) continue;   // never made there: as created
         Obj& to = a->second;
         const Obj& from = b->second;
         if (from.im.w != to.im.w || from.im.h != to.im.h || from.im.fmt != to.im.fmt || !!from.ms.img != !!to.ms.img ||
@@ -712,7 +717,7 @@ void Player::upload(Image& im, uint32_t mip, uint32_t x, uint32_t y, uint32_t w,
     for (uint32_t r = 0; r < nrows; r++) memcpy(ring_.map + at + (size_t)r * tight, rows + (size_t)r * row_bytes, tight);
     VkBufferImageCopy c{};
     c.bufferOffset = at;
-    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, 1 };
+    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip + mip, 0, 1 };
     c.imageOffset = { (int32_t)x, (int32_t)y, 0 };
     c.imageExtent = { w, h, 1 };
     vkCmdCopyBufferToImage(g.cmd, ring_.buf, im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
@@ -1440,7 +1445,7 @@ bool Player::readback(const Image& im, const std::string& path)
     if (!make_buffer(b, (VkDeviceSize)im.w * im.h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return false;
     g.begin();
     VkBufferImageCopy c{};
-    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, im.base_mip, 0, 1 };
     c.imageExtent = { im.w, im.h, 1 };
     vkCmdCopyImageToBuffer(g.cmd, im.img, VK_IMAGE_LAYOUT_GENERAL, b.buf, 1, &c);
     g.submit_wait();
@@ -1812,6 +1817,8 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
         }
     }
     segs_ = segments;
+    prep_reads_ = reads;
+    prep_carry_ = carry;
     // The instanced draw's variants (REC_VARIANT_MARK | k << 8 | draw): their
     // constants are per-frame data; variants of any other draw are ignored.
     std::vector<uint32_t> pf = per_frame;
@@ -1953,7 +1960,7 @@ bool Player::prepare(uint32_t last_draw, std::string& err, const std::vector<uin
                 r.y + r.h > im->h) { err = "read: object " + std::to_string(r.obj) + " is no 4-byte target holding the rectangle"; ok = false; break; }
             VkBufferImageCopy c{};
             c.bufferOffset = size;
-            c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, im->base_mip, 0, 1 };
             c.imageOffset = { (int32_t)r.x, (int32_t)r.y, 0 };
             c.imageExtent = { r.w, r.h, 1 };
             rcopy.push_back(c); rimg.push_back(im);
@@ -2090,6 +2097,15 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
     // others are made D32 alone (Gpu::depth_only_format): the same depth,
     // a stencil nothing reads.
     std::unordered_map<uint32_t, bool> stencil_used;
+    // Zero-copy mip-slice aliasing for REC_COPY_TARGET (e.g. glitch blur mip pyramid).
+    struct TexMeta { uint32_t fmt = 0, w = 0, h = 0, mips = 1, sel[4]{ 3, 0, 1, 2 }; bool has_upload = false; };
+    struct TgtMeta { uint32_t fmt = 0, w = 0, h = 0, seed_rb = 0; bool ms_used = false, snapped = false; };
+    struct CopyRec { uint32_t dst = 0, mip = 0, src = 0, cw = 0, ch = 0; };
+    std::unordered_map<uint32_t, TexMeta> tex_meta;
+    std::unordered_map<uint32_t, TgtMeta> tgt_meta;
+    std::vector<CopyRec> copy_recs;
+    std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> mip_alias;   // src_tgt -> {dst_tex, mip}
+    std::set<uint32_t> copy_dst_rt;
     {
         uint32_t pipe = 0, depth = 0, draw = 0, targets[4] = {}, ntargets = 0, gx = 1, gy = 1;
         std::unordered_map<uint32_t, bool> read;   // sampled, copied, viewed: through shows to the source
@@ -2106,12 +2122,23 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 ntargets = w[0] > 4 ? 4 : w[0];
                 for (uint32_t i = 0; i < ntargets; i++) targets[i] = w[2 + i];
             }
+            if (op == REC_TEXTURE_CREATE) {
+                TexMeta tm; tm.fmt = w[1]; tm.w = w[2]; tm.h = w[3]; tm.mips = w[4] ? w[4] : 1;
+                for (int k = 0; k < 4; k++) tm.sel[k] = w[8 + k];
+                tex_meta[w[0]] = tm;
+            }
+            if (op == REC_TEXTURE_UPLOAD && tex_meta.count(w[0])) tex_meta[w[0]].has_upload = true;
+            if (op == REC_TARGET_CREATE) tgt_meta[w[0]] = { w[1], w[2], w[3], w[4], false, false };
+            if (op == REC_COLOR_SNAPSHOT && tgt_meta.count(w[1])) tgt_meta[w[1]].snapped = true;
             if (live) {
                 if (op == REC_SURFACE_VIEW || op == REC_SRGB_VIEW || op == REC_COLOR_SNAPSHOT) { shows[w[0]] = w[1]; read[w[1]] = true; }
                 if (op == REC_BIND_TEXTURES) memcpy(&bound, &rec_[o + 8], sizeof bound);
                 if (op == REC_SAMPLE_GRID) { gx = w[0] ? w[0] : 1; gy = w[1] ? w[1] : 1; }
                 if (op == REC_DRAW && (draw <= last_draw || draw >= REC_VARIANT_MARK)) {
-                    for (uint32_t i = 0; i < ntargets; i++) needed[targets[i]] = true;
+                    for (uint32_t i = 0; i < ntargets; i++) {
+                        needed[targets[i]] = true;
+                        if (gx * gy > 1 && tgt_meta.count(targets[i])) tgt_meta[targets[i]].ms_used = true;
+                    }
                     if (depth) needed[depth] = true;
                     for (uint32_t u = 0; u < 16; u++)
                         if (bound.mask >> u & 1) needed[bound.unit[u].handle] = read[bound.unit[u].handle] = true;
@@ -2127,7 +2154,10 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                         else if (it->second != grid) it->second = 0;
                     }
                 }
-                if (op == REC_COPY_TARGET && draw <= last_draw) needed[w[0]] = needed[w[2]] = read[w[0]] = read[w[2]] = true;
+                if (op == REC_COPY_TARGET && draw <= last_draw) {
+                    needed[w[0]] = needed[w[2]] = read[w[0]] = read[w[2]] = true;
+                    copy_recs.push_back({ w[0], w[1], w[2], w[3], w[4] });
+                }
             }
             if (skipping) {
                 if (op == REC_SURFACE_VIEW || op == REC_SRGB_VIEW) owner[w[0]] = w[1];
@@ -2156,6 +2186,34 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             for (int k = 0; k < 8 && shows.count(h); k++) read[h = shows[h]] = true;
         for (auto& kv : twin_only)
             if (read.count(kv.first) || !g.sample_shading) kv.second = 0;
+
+        // Prove zero-copy mip-slice aliasing for REC_COPY_TARGET pyramid targets.
+        if (live && !copy_recs.empty()) {
+            std::unordered_map<uint32_t, int> src_cnt;
+            std::map<std::pair<uint32_t, uint32_t>, int> dst_mip_cnt;
+            for (const CopyRec& cr : copy_recs) {
+                src_cnt[cr.src]++;
+                dst_mip_cnt[{ cr.dst, cr.mip }]++;
+            }
+            std::set<uint32_t> protected_objs;
+            for (const Carry& c : prep_carry_) { protected_objs.insert(c.from); protected_objs.insert(c.to); }
+            for (const Read& r : prep_reads_) protected_objs.insert(r.obj);
+            for (const CopyRec& cr : copy_recs) {
+                if (src_cnt[cr.src] != 1 || dst_mip_cnt[{ cr.dst, cr.mip }] != 1 ||
+                    protected_objs.count(cr.src) || protected_objs.count(cr.dst))
+                    continue;
+                auto ti = tex_meta.find(cr.dst);
+                auto si = tgt_meta.find(cr.src);
+                if (ti == tex_meta.end() || si == tgt_meta.end()) continue;
+                if (ti->second.has_upload || ti->second.fmt != si->second.fmt || cr.mip >= ti->second.mips) continue;
+                if (si->second.seed_rb != 0 || si->second.ms_used || si->second.snapped) continue;
+                const uint32_t mw = std::max(1u, ti->second.w >> cr.mip);
+                const uint32_t mh = std::max(1u, ti->second.h >> cr.mip);
+                if (si->second.w != mw || si->second.h != mh || cr.cw != mw || cr.ch != mh) continue;
+                mip_alias[cr.src] = { cr.dst, cr.mip };
+                copy_dst_rt.insert(cr.dst);
+            }
+        }
     }
     auto make = [&](uint32_t id) {   // an object the drawn range needs (live), any (verification)
         if (!live || needed.count(id)) return true;
@@ -2400,6 +2458,24 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         return true;
     };
     g.begin();
+    // Pre-create mip-aliased REC_COPY_TARGET destination textures with COLOR_ATTACHMENT_BIT
+    // so pyramid target draws render directly into their mip slices with zero copies.
+    for (uint32_t dst_id : copy_dst_rt) {
+        if (!make(dst_id)) continue;
+        const TexMeta& tm = tex_meta[dst_id];
+        Obj& ob = objs_[dst_id]; ob.kind = 1;
+        mem_what_ = "texture (mip-aliased RT)"; mem_obj_ = dst_id;
+        if (!make_image(ob.im, be_format(tm.fmt), tm.w, tm.h, tm.mips, true)) {
+            err = "mip-aliased texture"; return false;
+        }
+        vkDestroyImageView(g.device, ob.im.view, nullptr);
+        VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        vci.image = ob.im.img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = ob.im.fmt;
+        vci.components = { sel_swizzle(tm.sel[1]), sel_swizzle(tm.sel[2]), sel_swizzle(tm.sel[3]), sel_swizzle(tm.sel[0]) };
+        ob.comps = vci.components;
+        vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, ob.im.mips, 0, 1 };
+        vkCreateImageView(g.device, &vci, nullptr, &ob.im.view);
+    }
     for (size_t o = 8; o + 8 <= rec_.size();) {
         uint32_t op, bytes; memcpy(&op, &rec_[o], 4); memcpy(&bytes, &rec_[o + 4], 4);
         const uint8_t* p = &rec_[o + 8];
@@ -2423,7 +2499,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 fprintf(stderr, "player: texture %u format %u not supported, left unbound\n", w[0], w[1]);
                 break;
             }
-            if (!make(w[0])) break;
+            if (!make(w[0]) || objs_.count(w[0])) break;   // already pre-created for mip-aliasing
             Obj& ob = objs_[w[0]]; ob.kind = 1;
             mem_what_ = "texture"; mem_obj_ = w[0];
             if (!make_image(ob.im, be_format(w[1]), w[2], w[3], w[4] ? w[4] : 1, false)) { err = "texture"; return false; }
@@ -2442,6 +2518,21 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             break;
         case REC_TARGET_CREATE: {
             if (!make(w[0])) break;
+            auto ma = mip_alias.find(w[0]);
+            if (ma != mip_alias.end() && objs_.count(ma->second.first)) {
+                // Zero-copy 1-mip view directly into the mipmapped pyramid texture.
+                const Image& par = objs_[ma->second.first].im;
+                const uint32_t mip = ma->second.second;
+                Obj& ob = objs_[w[0]]; ob.kind = 2; ob.alias_parent = ma->second.first; ob.alias_mip = mip;
+                ob.im = par; ob.im.mem = VK_NULL_HANDLE;
+                ob.im.w = std::max(1u, par.w >> mip); ob.im.h = std::max(1u, par.h >> mip);
+                ob.im.mips = 1; ob.im.base_mip = mip;
+                VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+                vci.image = par.img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = par.fmt;
+                vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mip, 1, 0, 1 };
+                vkCreateImageView(g.device, &vci, nullptr, &ob.im.view);
+                break;
+            }
             Obj& ob = objs_[w[0]]; ob.kind = 2;
             mem_what_ = "target"; mem_obj_ = w[0];
             if (!make_image(ob.im, be_format(w[1]), w[2], w[3], 1, true)) { err = "target"; return false; }
@@ -2471,7 +2562,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             vci.image = t.img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = t.fmt;
             vci.components = { sel_swizzle(w[5]), sel_swizzle(w[6]), sel_swizzle(w[7]), sel_swizzle(w[4]) };
             ob.comps = vci.components;
-            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, t.base_mip, 1, 0, 1 };
             vkCreateImageView(g.device, &vci, nullptr, &ob.im.view);
             break;
         }
@@ -2487,7 +2578,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
             vci.image = t.img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = ob.im.fmt;
             vci.components = comps;
-            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, t.mips, 0, 1 };
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, t.base_mip, t.mips, 0, 1 };
             vkCreateImageView(g.device, &vci, nullptr, &ob.im.view);
             break;
         }
@@ -2533,11 +2624,17 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         }
         case REC_COPY_TARGET: {
             if (!objs_.count(w[0]) || !objs_.count(w[2])) break;   // not made (live: past the drawn range)
+            auto ma = mip_alias.find(w[2]);
+            if (ma != mip_alias.end() && ma->second.first == w[0] && ma->second.second == w[1]) {
+                // Zero-copy mip-slice alias: draw already rendered directly into dst mip w[1].
+                if (live && draw <= last_draw) written_.push_back(w[0]);
+                break;
+            }
             if (mem_on_) { mem_used(w[0]); mem_used(w[2]); }
             ms_to_grid(target_of(w[2]));
             const Image& t = objs_[w[2]].im;
             VkImageCopy c{};
-            c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, t.base_mip, 0, 1 };
             c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, w[1], 0, 1 };
             c.extent = { w[3], w[4], 1 };
             vkCmdCopyImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, objs_[w[0]].im.img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
@@ -2552,7 +2649,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
             if (op == REC_CLEAR_COLOR_RECT) {
                 fprintf(stderr, "player: draw %u clears a rectangle; whole target cleared\n", draw);
             }
-            const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            const VkImageSubresourceRange r{ VK_IMAGE_ASPECT_COLOR_BIT, t.base_mip, 1, 0, 1 };
             vkCmdClearColorImage(cmd_, t.img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
             Obj& to = objs_[w[0]];
             uint32_t gx = 1, gy = 1;
@@ -2563,7 +2660,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                 twin_list += (twin_list.empty() ? "" : ", ") + std::to_string(w[0]) + " before draw " + std::to_string(draw + 1);
             }
             if (to.ms.img) {   // a twin: both cleared
-                vkCmdClearColorImage(cmd_, to.ms.img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &r);
+                const VkImageSubresourceRange rm{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                vkCmdClearColorImage(cmd_, to.ms.img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &rm);
                 to.ms_state = MS_SYNC;
             }
             barrier();
@@ -2845,7 +2943,9 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                     for (uint32_t u = 0; u < 16 && why.empty(); u++) {
                         if (!(st.tex.mask >> u & 1)) continue;
                         const Image* im = image_of(st.tex.unit[u].handle);
-                        if (im && im->img && (im->img == tg.im.img || im->img == tg.ms.img)) why = "samples its target";
+                        if (im && im->img && (im->img == tg.im.img || im->img == tg.ms.img) &&
+                            tg.im.base_mip >= im->base_mip && tg.im.base_mip < im->base_mip + im->mips)
+                            why = "samples its target";
                     }
                     if (why.empty()) overwrite_full(st.pipe, p + 16, nv, stride, ni, st.vs, st.vs_n, vp, rw, rh, why);
                 }
