@@ -59,6 +59,7 @@
 #include "settings_window.h"
 
 #include <windows.h>
+#include <cwctype>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -617,6 +618,11 @@ static std::atomic<bool> g_no_models{ false };
 static bool g_status_on_load = false;
 // --preview <file>: this process is a preview (see wWinMain); its window.
 static bool g_preview = false;
+// Saver windows use the independent preview host path, with the normal model set.
+static bool g_saver = false, g_saver_config = false;
+static HWND g_saver_parent = nullptr;
+static POINT g_saver_mouse{};
+static ULONGLONG g_saver_started = 0;
 static std::wstring g_preview_file;
 static bool g_preview_bad = false;   // the file was rejected: no retry at 720p
 static const wchar_t* const kPreviewClass = L"FURIA-LWP.Preview";
@@ -1068,7 +1074,7 @@ struct Desk {
 // The resolution item asks for another record than the one playing.
 static bool res_changed(int playing)
 {
-    return g_settings.res != playing && (g_settings.res == 720 || g_has_1080);
+    return !g_saver_parent && g_settings.res != playing && (g_settings.res == 720 || g_has_1080);
 }
 
 // FURY_LOG=<file>: one line per live change of the settings (what, how, how long).
@@ -1251,7 +1257,7 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
     // The model set ([models]): its every model equally likely, all resident.
     ModelSet models = model_set(g_settings.models);
     LeaveCriticalSection(&g_lock);
-    if (g_preview) {   // the one file, no fallback: a reject is the preview's answer
+    if (g_preview && !g_saver) {   // the one file, no fallback: a reject is the preview's answer
         models = ModelSet();
         models.files = { g_preview_file };
         const size_t sl = g_preview_file.find_last_of(L"\\/");
@@ -1260,9 +1266,10 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
         models.names = { fury_utf8(n) };
         models.how = "the preview's file";
     }
+    if (models.files.empty() && g_saver) { err = "No models: add models/Fury/*.points2 beside the screensaver."; return false; }
     if (!g_preview && models.files.empty()) return wait_for_models(k);
     if (!player->load(d.rec, d.spv, err, kLiveRing)) return false;
-    if (g_preview) {
+    if (g_preview && !g_saver) {
         std::string skipped;
         if (!scene->load_models(*player, models.files, models.names, skipped, err)) {
             err = skipped.empty() ? err : skipped;
@@ -1291,7 +1298,7 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
     scene->draw_start_fx(g_settings.fx.start_effect);
     // [models] hold_seconds, before start (it holds the first model too); a
     // preview has one model: nothing to hold.
-    scene->logic().set_hold(g_preview ? 0.0f : g_settings.hold);
+    scene->logic().set_hold(g_preview && !g_saver ? 0.0f : g_settings.hold);
     // [models] morph_wait_seconds, before start (it counts from the first
     // frame); the preview too: its shots are the wallpaper's.
     scene->logic().set_morph_wait(g_settings.morph_wait);
@@ -1306,7 +1313,7 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
     g_playing = true;
     Swap s;
     s.surface = k.surface;
-    s.letterbox = g_preview;
+    s.letterbox = g_preview && !g_saver;
     s.mode = pick_present_mode(g, s.surface, g_settings.fps, k.hz);
     fury_mem_stage("furia-lwp: before the swapchain");
     // A preview started minimised has no chain until it is restored.
@@ -1447,6 +1454,12 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
             }
         }
         if (g_preview) {
+            if (g_saver_parent && GetTickCount64() - checked >= 250) {
+                checked = GetTickCount64();
+                if (!IsWindow(g_saver_parent) || !IsWindow(k.wnd)) { g_quit = true; break; }
+                RECT rect{}; GetClientRect(g_saver_parent, &rect);
+                SetWindowPos(k.wnd, nullptr, 0, 0, rect.right, rect.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             // FURY_PREVIEW_SCRIPT's steps that are due.
             const double since = std::chrono::duration<double>(std::chrono::steady_clock::now() - play_t0).count();
             while (script_at < script.size() && script[script_at].t <= since) {
@@ -1705,7 +1718,19 @@ static bool play(Gpu& g, Desk& k, const Data& d, const FuryEnv& env, bool args, 
 // sees g_quit between frames; the window goes when main ends).
 static LRESULT CALLBACK preview_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (g_saver && !g_saver_parent) {
+        if (msg == WM_SETCURSOR) { SetCursor(nullptr); return TRUE; }
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_LBUTTONDOWN ||
+            msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_MOUSEWHEEL ||
+            (msg == WM_ACTIVATEAPP && !wp)) { g_quit = true; return 0; }
+        if (msg == WM_MOUSEMOVE && GetTickCount64() - g_saver_started > 1000) {
+            POINT point; GetCursorPos(&point);
+            if (abs(point.x - g_saver_mouse.x) > 4 || abs(point.y - g_saver_mouse.y) > 4) g_quit = true;
+        }
+        if (msg == WM_SYSCOMMAND && ((wp & 0xfff0) == SC_SCREENSAVE || (wp & 0xfff0) == SC_MONITORPOWER)) return 0;
+    }
     switch (msg) {
+    case WM_DESTROY: if (g_saver) g_quit = true; break;
     case WM_CLOSE: g_quit = true; return 0;
     case WM_KEYDOWN: if (wp == VK_ESCAPE) { g_quit = true; return 0; } break;
     case WM_ERASEBKGND: return 1;   // the swapchain covers it
@@ -1774,6 +1799,25 @@ static HWND open_preview_window(HINSTANCE inst)
     return h;
 }
 
+static HWND open_saver_window(HINSTANCE inst)
+{
+    WNDCLASSW wc{}; wc.lpfnWndProc = preview_proc; wc.hInstance = inst;
+    wc.lpszClassName = L"FURIA-LWP.ScreenSaver";
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    RegisterClassW(&wc);
+    RECT rect{};
+    if (g_saver_parent) GetClientRect(g_saver_parent, &rect);
+    else { rect.left = GetSystemMetrics(SM_XVIRTUALSCREEN); rect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+           rect.right = rect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN); rect.bottom = rect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN); }
+    GetCursorPos(&g_saver_mouse);
+    g_saver_started = GetTickCount64();
+    HWND window = CreateWindowExW(g_saver_parent ? 0 : WS_EX_TOPMOST, wc.lpszClassName, L"FURIA-LWP",
+        (g_saver_parent ? WS_CHILD : WS_POPUP) | WS_VISIBLE,
+        rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, g_saver_parent, nullptr, inst, nullptr);
+    if (window && !g_saver_parent) { SetForegroundWindow(window); SetFocus(window); }
+    return window;
+}
+
 // ---- main -------------------------------------------------------------------
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
@@ -1789,6 +1833,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         wchar_t** a = CommandLineToArgvW(GetCommandLineW(), &n);
         for (int i = 1; a && i + 1 < n; i++)
             if (!wcscmp(a[i], L"--preview")) { g_preview = true; g_preview_file = a[i + 1]; }
+        wchar_t exe[MAX_PATH]{}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const size_t length = wcslen(exe);
+        const bool scr = length >= 4 && !_wcsicmp(exe + length - 4, L".scr");
+        if ((scr && !g_preview) || (a && n > 1 && (a[1][0] == L'/' || a[1][0] == L'-') &&
+                    a[1][1] && (!a[1][2] || a[1][2] == L':') && wcschr(L"sSpPcC", a[1][1]))) {
+            const wchar_t mode = (a && n > 1)
+                ? (((a[1][0] == L'/' || a[1][0] == L'-') && a[1][1]) ? (wchar_t)towlower(a[1][1]) : L'\0')
+                : L'c';
+            if (mode != L's' && mode != L'p' && mode != L'c') { LocalFree(a); return 1; }
+            g_saver = g_preview = true;
+            g_saver_config = mode == L'c';
+            if (mode == L'p') {
+                const wchar_t* value = a[1][2] == L':' ? a[1] + 3 : n > 2 ? a[2] : L"";
+                wchar_t* end = nullptr;
+                const unsigned long long handle = wcstoull(value, &end, 10);
+                g_saver_parent = (HWND)(uintptr_t)handle;
+                if (!*value || !end || *end || !IsWindow(g_saver_parent)) { LocalFree(a); return 1; }
+            }
+        }
         if (a) LocalFree(a);
     }
     // Tests (settings_window.h): the window captured, or driven by a script.
@@ -1821,6 +1884,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     int argc = 0;   // --settings taken out
     bool attach_log = false;
     for (int i = 0; i < argc0; i++) {
+        if (g_saver && i) continue;   // /s, /p HWND, /c[:HWND] are never data arguments
         if (i && !wcscmp(argv[i], L"--settings")) g_open_settings = !g_preview;
         else if (i && !wcscmp(argv[i], L"--attach-log")) attach_log = !g_preview;
         else if (i && i + 1 < argc0 && !wcscmp(argv[i], L"--preview")) i++;   // taken above
@@ -1910,6 +1974,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         return rc;
     }
 
+    if (g_saver_config) {
+        g_has_fx = !data.empty();
+        settings_open(settings_host());
+        while (settings_is_open()) Sleep(50);   // the configuration window owns this process's lifetime
+        settings_close();
+        CoUninitialize();
+        return 0;
+    }
+    if (g_saver) {
+        g_settings.pause_fullscreen = false;
+        g_settings.pause_covered = false;
+        // Never prompt for loopback audio from the system screensaver host.
+        g_settings.music = g_has_theme ? kMusicMenu : kMusicNone;
+    }
+
     HWND control = nullptr;
     NOTIFYICONDATAW nid{ sizeof nid };
     Desk k{};
@@ -1996,7 +2075,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (g_attach.progman && k.wnd) attach_place(k.wnd);
     attach_dump("our window made", k.wnd);
     } else {
-        k.wnd = open_preview_window(inst);
+        k.wnd = g_saver ? open_saver_window(inst) : open_preview_window(inst);
+        if (!k.wnd) { CoUninitialize(); return 1; }
         k.hz = 60;
         HMONITOR hm = MonitorFromWindow(k.wnd, MONITOR_DEFAULTTOPRIMARY);
         MONITORINFOEXW mx{};
@@ -2011,6 +2091,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     Gpu g;
     std::string err;
     auto fail = [&](const std::string& what) {
+        if (g_saver) { live_log("screensaver: %s\n", what.c_str()); return 1; }
         if (g_preview) MessageBoxW(k.wnd, fury_wide(what).c_str(), L"FURIA-LWP preview", MB_ICONERROR);
         else MessageBoxA(nullptr, what.c_str(), "FURIA-LWP", MB_ICONERROR);
         return 1;
@@ -2043,7 +2124,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
         // and the other is prepared, in this process. A 1080p record that
         // cannot be prepared is dropped (the item greyed) and 720p plays.
         while (rc == 0 && !g_quit && !g_shell_lost) {
-            const bool hd = !args && g_settings.res == 1080 && g_has_1080;
+            const bool hd = !args && !g_saver_parent && g_settings.res == 1080 && g_has_1080;
             g_res = hd ? 1080 : 720;
             const Data& d = args ? given : hd ? d1080 : d720;
             if (!play(g, k, d, env, args, err)) {
