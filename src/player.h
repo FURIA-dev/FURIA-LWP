@@ -88,6 +88,7 @@ struct Image {
     VkImageView zview = VK_NULL_HANDLE;    // depth: its depth aspect alone, to sample
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, h = 0, mips = 1;
+    uint32_t rec_w = 0, rec_h = 0;         // recorded dimensions (differ from w/h when set_render_scale is used)
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 };
@@ -215,6 +216,11 @@ public:
     void dont_care_loads(bool on) { dont_care_ = on; }
     void fixed_geometry(const std::vector<uint32_t>& draws) { fixed_ = draws; }
     const std::string& overwrite_note() const { return overwrite_note_; }
+    // Before prepare(): optional high-resolution output target (e.g. 2560x1440,
+    // 3840x2160, 5120x2880) when playing 1080.rec. Full-res targets scale to
+    // out_w x out_h, half-res targets (and glitch mip chains) to out_w/2 x out_h/2,
+    // while bloom (480x270) and exposure (240x135) stay at recorded sizes.
+    void set_render_scale(uint32_t out_w, uint32_t out_h) { scale_w_ = out_w; scale_h_ = out_h; }
     struct Blend { float k[4]; };
     void blend_choices(uint32_t draw, const std::vector<Blend>& choices) { blend_draw_ = draw; blend_k_ = choices; }
     void select_blend(uint32_t k) { if (k < blend_cmds_.size()) blend_sel_ = k; }
@@ -379,6 +385,8 @@ private:
     bool drop_depth_ = true;
     std::string depth_note_;
     bool twin_clear_ = true, dont_care_ = true;
+    uint32_t scale_w_ = 0, scale_h_ = 0;
+    uint32_t rec_init_w_ = 0, rec_init_h_ = 0;
     std::vector<uint32_t> fixed_;                     // fixed_geometry()
     std::string overwrite_note_;
     std::vector<uint32_t> written_;                   // live: targets the frame writes (adopt_targets)
@@ -439,6 +447,7 @@ private:
     struct InstRecorded { const float* verts = nullptr; const uint32_t* idx = nullptr;
                           uint32_t nv = 0, stride = 0, ni = 0; int slot[6]{}; };
     bool inst_recorded(InstRecorded& d, std::string& err) const;
+    void scaled_dims(uint32_t w, uint32_t h, uint32_t& ow, uint32_t& oh) const;
 
     bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, bool device_local = false);
     bool make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t mips, bool target,
