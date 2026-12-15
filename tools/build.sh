@@ -59,6 +59,7 @@ $CXX -municode -mwindows -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 src/vk.cpp src/pl
     src/fury_clouds.cpp src/fury_models.cpp src/fury_scene.cpp src/music.cpp src/settings_window.cpp \
     src/wallpaper_main.cpp build/furia-lwp_res.o -o build/furia-lwp.exe -ldwmapi -lshell32 -lole32 -luuid \
     -luser32 -lgdi32 -lcomctl32 -ladvapi32 -luxtheme -lcomdlg32
+cp build/furia-lwp.exe build/FURIA-LWP.scr
 # extract_game_models.exe: the ship models out of data00 / data02 / data03.psarc
 # (extract_game_models.py's twin, byte-identical output; -ffp-contract=off is part of that).
 # zlib 1.3.1 inflate only, built as the reference builds it (Z_PREFIX, Z_SOLO, -w).

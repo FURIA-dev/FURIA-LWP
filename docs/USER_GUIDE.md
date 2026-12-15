@@ -1,11 +1,12 @@
 # FURIA-LWP
 
-WipEout HD Fury's menu backdrop as an animated Windows desktop background:
+WipEout HD Fury's menu backdrop as a live wallpaper and desktop screensaver:
 the particle ships, camera shots, morphs, glitches and music reaction of
-`BackgroundAnimFury`, drawn natively with Vulkan to match the game 1:1.
+`BackgroundAnimFury`, drawn natively with Vulkan (Windows/Android) or Metal (macOS) to match the game 1:1.
 
-Windows 10 or 11, a Vulkan-capable GPU. Also an Android live wallpaper
-([below](#android)).
+Windows 10/11 with Vulkan, or macOS with Metal. Also an Android live wallpaper
+([below](#android)). See [setup](SETUP.md) for installation and the Windows
+and macOS screensavers.
 
 > **Work in progress.** It matches the game, but it is not fully optimised
 > yet: expect roughly 400 MB of RAM and 200 MB of VRAM. As of 1.0.5 more

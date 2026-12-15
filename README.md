@@ -1,10 +1,10 @@
 # FURIA-LWP
 
-WipEout HD Fury's menu backdrop as an animated Windows desktop / Android background:
+WipEout HD Fury's menu backdrop as a Windows / macOS live wallpaper and screensaver, and an Android live wallpaper:
 the particle ships, camera shots, morphs, glitches and music reaction of
-`BackgroundAnimFury`, drawn natively with Vulkan to match the game 1:1.
+`BackgroundAnimFury`, drawn natively with Vulkan (Windows/Android) and Metal (macOS) to match the game 1:1.
 
-Windows 10/11 or Android, a Vulkan-capable GPU. Not the game, not a port of it, not
+Windows 10/11 (Vulkan), macOS 10.14+ Intel / 11.0+ Apple Silicon (native Metal), or Android (Vulkan). Not the game, not a port of it, not
 an emulator, and no game files are included.
 
 > **Work in progress.** It is not fully optimised
@@ -19,9 +19,15 @@ an emulator, and no game files are included.
    - It also accepts `data02.psarc` and `data03.psarc` and turns WipEout
      HD's 13 original ships into point clouds. The game never had any for
      them, so they have probably never been seen like this before.
-3. Start `furia-lwp.exe`. It sits in the tray: right-click it for Settings.
+3. On Windows, start `furia-lwp.exe` (it sits in the tray: right-click it for
+   Settings), or install `FURIA-LWP.scr` for screensaver mode. On macOS, open
+   **FURIA-LWP** and use its menu bar icon (or install `FURIA-LWP.saver`).
 4. Your own models work too, with or without the game: drop an `.fbx`,
-   `.obj`, `.stl` or `.pmx` onto `convert_model.bat` (Python 3 + numpy).
+   `.obj`, `.stl` or `.pmx` onto `convert_model.bat` (or run
+   `convert_model.py`, Python 3 + numpy).
+
+See [installation and screensavers](docs/SETUP.md) for platform install
+commands and screensaver setup.
 
 Everything else (what each option does, the HD ships, the converter's
 switches and pitfalls, known issues) is in the
@@ -97,6 +103,16 @@ ANDROID_HOME=<sdk> ANDROID_NDK_ROOT=<ndk> JDK_BIN=<jdk>/bin bash android/build-a
 The result is `build/android/furia-lwp.apk`, signed with the debug key.
 [`android/README.md`](android/README.md) has the details, the overrides
 and release signing.
+
+**macOS** (Apple Silicon macOS 11+ or Intel macOS 10.14+ on native Metal; requires only Xcode Command Line Tools — no Homebrew or MoltenVK):
+
+```bash
+bash macos/build-macos.sh
+```
+
+The result is `build/macos/FURIA-LWP.app` (self-contained with `data/` and the
+example models; supports `ARCH=arm64|x86_64|universal`). [`macos/README.md`](macos/README.md)
+has the details, CLI switches, and Mac audio reactivity notes (macOS 14.2+).
 
 `docs/` has the working notes: [status](docs/STATUS.md), the
 [renderer](docs/renderer.md), the [backdrop's logic](docs/background_logic.md),

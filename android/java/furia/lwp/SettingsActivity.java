@@ -200,8 +200,12 @@ public class SettingsActivity extends Activity {
                 fi, i -> { s.freeAfterMinutes = Settings.FREE_AFTER[i]; commit(); });
 
         header(R.string.sec_display);
-        radioRow(R.string.resolution, R.string.info_resolution, new int[] { R.string.res_720, R.string.res_1080 }, s.res == 1080 ? 1 : 0,
-                i -> { s.res = i == 1 ? 1080 : 720; commit(); });
+        final int[] resVals = { 0, 720, 1080, 1440, 2160 };
+        int ri = 1;   // default 720p
+        for (int k = 0; k < resVals.length; k++) if (resVals[k] == s.res) ri = k;
+        radioRow(R.string.resolution, R.string.info_resolution,
+                new int[] { R.string.res_auto, R.string.res_720, R.string.res_1080, R.string.res_1440, R.string.res_2160 },
+                ri, i -> { s.res = resVals[i]; commit(); });
         switchRow(R.string.glitch, R.string.info_glitch, s.glitch, on -> { s.glitch = on; commit(); });
         fxRow("start_effect", R.string.start_effect, R.string.info_start_effect);
 

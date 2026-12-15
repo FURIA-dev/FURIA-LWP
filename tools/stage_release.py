@@ -11,6 +11,9 @@ if os.path.exists(st):
 os.makedirs(os.path.join(st, "docs"))
 for src, dst in [
     ("build/furia-lwp.exe", "furia-lwp.exe"),
+    ("build/furia-lwp.exe", "FURIA-LWP.scr"),
+    ("install-windows.ps1", "install-windows.ps1"),
+    ("docs/SETUP.md", "docs/SETUP.md"),
     ("build/extract_game_models.exe", "extract_game_models.exe"),
     ("extract_game_models.bat", "extract_game_models.bat"),
     ("extract_game_models.py", "extract_game_models.py"),
@@ -23,6 +26,7 @@ for src, dst in [
 ]:
     shutil.copy2(os.path.join(root, src), os.path.join(st, dst))
 shutil.copytree(os.path.join(root, "data"), os.path.join(st, "data"))
+shutil.copytree(os.path.join(root, "examples"), os.path.join(st, "examples"))
 
 def text(p):
     return open(os.path.join(root, p), encoding="utf-8", errors="replace").read().replace("\r\n", "\n").strip("\n")

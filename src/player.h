@@ -3,6 +3,9 @@
 // in SPIR-V (frame.spv). Translations of RSX state follow the port's Vulkan
 // backend (ps3recomp rsx_vulkan_backend.c, MIT).
 #pragma once
+#ifdef FURIA_METAL_BACKEND
+#include "furia_metal_player.h"
+#else
 #include "vk.h"
 
 #include <atomic>
@@ -59,6 +62,7 @@ struct Gpu {
     VkFormat depth_only_format = VK_FORMAT_UNDEFINED;   // D32 alone where it is depth_format's depth (Gpu::init)
     bool sample_shading = false;           // antialiased targets need it (Player::ms_*)
     bool alpha_to_one = false;             // ANTI_ALIASING_CONTROL bit 8 (rsx_vk_ms_key.h)
+    bool has_compute = false;              // graphics queue also supports compute dispatches
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -88,6 +92,8 @@ struct Image {
     VkImageView zview = VK_NULL_HANDLE;    // depth: its depth aspect alone, to sample
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     uint32_t w = 0, h = 0, mips = 1;
+    uint32_t rec_w = 0, rec_h = 0;         // recorded dimensions (differ from w/h when set_render_scale is used)
+    uint32_t base_mip = 0;                 // non-zero for zero-copy mip-slice target views
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 };
@@ -215,6 +221,11 @@ public:
     void dont_care_loads(bool on) { dont_care_ = on; }
     void fixed_geometry(const std::vector<uint32_t>& draws) { fixed_ = draws; }
     const std::string& overwrite_note() const { return overwrite_note_; }
+    // Before prepare(): optional high-resolution output target (e.g. 2560x1440,
+    // 3840x2160, 5120x2880) when playing 1080.rec. Full-res targets scale to
+    // out_w x out_h, half-res targets (and glitch mip chains) to out_w/2 x out_h/2,
+    // while bloom (480x270) and exposure (240x135) stay at recorded sizes.
+    void set_render_scale(uint32_t out_w, uint32_t out_h) { scale_w_ = out_w; scale_h_ = out_h; }
     struct Blend { float k[4]; };
     void blend_choices(uint32_t draw, const std::vector<Blend>& choices) { blend_draw_ = draw; blend_k_ = choices; }
     void select_blend(uint32_t k) { if (k < blend_cmds_.size()) blend_sel_ = k; }
@@ -344,6 +355,10 @@ private:
         int kind; Image im; uint32_t owner = 0;
         VkComponentMapping comps{};
         Image ms; uint32_t sx = 0, sy = 0; int ms_state = MS_GRID;
+        bool pending_clear = false;
+        VkClearColorValue clear_val{};
+        uint32_t alias_parent = 0;   // non-zero: zero-copy 1-mip view into objs_[alias_parent].im.img
+        uint32_t alias_mip = 0;
     };
     // p: by (ms_key << 1 | with_depth); ms_key as the backend's vk_eng_variant.
     struct Pipe { const uint8_t* rec = nullptr; std::vector<uint32_t> vs, ps;
@@ -379,6 +394,8 @@ private:
     bool drop_depth_ = true;
     std::string depth_note_;
     bool twin_clear_ = true, dont_care_ = true;
+    uint32_t scale_w_ = 0, scale_h_ = 0;
+    uint32_t rec_init_w_ = 0, rec_init_h_ = 0;
     std::vector<uint32_t> fixed_;                     // fixed_geometry()
     std::string overwrite_note_;
     std::vector<uint32_t> written_;                   // live: targets the frame writes (adopt_targets)
@@ -416,6 +433,9 @@ private:
     struct InstState {
         VkPipeline pipe = VK_NULL_HANDLE; VkDescriptorSet set = VK_NULL_HANDLE;
         VkRenderingAttachmentInfo ca[4]{}, da{}; uint32_t nca = 0; bool depth = false, stencil = false;
+        VkImage ca_img[4]{}, da_img = VK_NULL_HANDLE;
+        uint32_t ca_mip[4]{};
+        VkImageAspectFlags da_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
         VkRect2D area{}; VkViewport vp{}; VkRect2D sc{}; uint32_t stencil_ref = 0; float blend[4]{};
         bool has_b = false;
     } inst_st_;
@@ -440,12 +460,49 @@ private:
                           uint32_t nv = 0, stride = 0, ni = 0; int slot[6]{}; };
     bool inst_recorded(InstRecorded& d, std::string& err) const;
 
+    // Single-pass compute exposure ladder state (replaces 9-10 sequential tiny
+    // render passes + snapshot copy + readback blit when proven self-contained).
+    struct ExpoStep {
+        uint32_t dst_w = 0, dst_h = 0, src_w = 0, src_h = 0;
+        uint32_t src_tex_w = 0, src_tex_h = 0, pad0 = 0, pad1 = 0;
+        float u0 = 0.0f, v0 = 0.0f, du = 0.0f, dv = 0.0f;
+    };
+    struct ExpoParams {
+        uint32_t num_steps = 0, read_w = 0, read_h = 0, pad = 0;
+        ExpoStep steps[16]{};
+    };
+    struct ExpoPlan {
+        bool valid = false;
+        uint32_t first_draw = 0, last_draw = 0;
+        uint32_t in_obj = 0;
+        ExpoParams params{};
+        std::vector<uint32_t> skip_draws;
+        std::vector<uint32_t> internal_objs;
+    };
+    bool has_compute_expo_ = false;
+    ExpoPlan expo_plan_{};
+    VkDescriptorSetLayout expo_dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout expo_layout_ = VK_NULL_HANDLE;
+    VkDescriptorPool expo_dpool_ = VK_NULL_HANDLE;
+    VkDescriptorSet expo_set_ = VK_NULL_HANDLE;
+    VkPipeline expo_p0_ = VK_NULL_HANDLE, expo_p1_ = VK_NULL_HANDLE, expo_pt_ = VK_NULL_HANDLE;
+    VkSampler expo_smp_ = VK_NULL_HANDLE;
+    Buffer expo_ubo_, expo_buf_a_, expo_buf_b_;
+    std::vector<Read> prep_reads_;
+    std::vector<Carry> prep_carry_;
+
+    bool detect_compute_expo(uint32_t last_draw, const Read& rd, const std::vector<Carry>& carry, ExpoPlan& out) const;
+    bool init_compute_expo(const Image& in_im, std::string& err);
+    void record_compute_expo(VkCommandBuffer c) const;
+    void scaled_dims(uint32_t w, uint32_t h, uint32_t& ow, uint32_t& oh) const;
+
     bool make_buffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, bool device_local = false);
     bool make_image(Image& im, VkFormat fmt, uint32_t w, uint32_t h, uint32_t mips, bool target,
-                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT);
+                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, bool allow_mutable = false);
     bool ms_twin(Obj& o, uint32_t sx, uint32_t sy);
     VkDeviceSize ring_alloc(VkDeviceSize bytes, VkDeviceSize align);
     void barrier(VkCommandBuffer c = VK_NULL_HANDLE);
+    void flush_clear(Obj& ob, VkCommandBuffer c);
     bool build(uint32_t last_draw, bool live, const std::string& dump_inputs, const std::string& dump_final,
                std::string& err, const std::vector<uint32_t>& per_frame = {});
     void copy_image(VkCommandBuffer c, const Image& from, const Image& to);
@@ -488,3 +545,4 @@ private:
                         const uint8_t* vs, uint32_t vs_n, const VkViewport& vp, uint32_t rw, uint32_t rh,
                         std::string& why) const;
 };
+#endif   // FURIA_METAL_BACKEND

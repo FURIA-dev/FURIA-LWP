@@ -100,7 +100,18 @@ bool android_settings_load(const std::string& path, AndroidSettings& s)
     Ini ini;
     if (!read_ini(path, ini)) return false;
     // [display] resolution, [display] glitch: load_settings'.
-    s.res = get_int(ini, "display", "resolution", 720) == 1080 ? 1080 : 720;
+    if (const std::string* rv = get(ini, "display", "resolution")) {
+        const std::string rl = lower(trim(*rv));
+        if (rl == "auto" || rl == "native" || rl == "0") s.res = 0;
+        else if (rl == "4k") s.res = 2160;
+        else {
+            const int n = atoi(rl.c_str());
+            if (n <= 720) s.res = 720;
+            else if (n <= 1080) s.res = 1080;
+            else if (n <= 1440) s.res = 1440;
+            else s.res = 2160;
+        }
+    }
     // [effects], [display] glitch, [colours]: the shared reader (fury_scene.cpp).
     s.fx.load_ini(path);
     s.glitch = s.fx.glitch;
@@ -141,7 +152,10 @@ std::string AndroidSettings::line() const
     std::string m;
     for (const std::wstring& e : models) m += (m.empty() ? "" : ",") + fury_utf8(e);
     char b[512];
-    snprintf(b, sizeof b, "resolution %d, glitch %d, music %s, hold %g s, morph wait %g s, colours %s, pause in battery saver %d, free memory after %d min off", res,
+    char rbuf[16];
+    if (res <= 0) snprintf(rbuf, sizeof rbuf, "auto");
+    else snprintf(rbuf, sizeof rbuf, "%d", res);
+    snprintf(b, sizeof b, "resolution %s, glitch %d, music %s, hold %g s, morph wait %g s, colours %s, pause in battery saver %d, free memory after %d min off", rbuf,
              (int)glitch, music == kAndroidMusicMenu ? "menu" : music == kAndroidMusicPc ? "this phone's output" : music == kAndroidMusicNone ? "none" : "(default)", (double)hold,
              (double)morph_wait, fx.colours.spec().c_str(), (int)pause_battery_saver, free_after_minutes);
     return std::string(b) + ", effects off [" + off + "], models [" + m + "]";

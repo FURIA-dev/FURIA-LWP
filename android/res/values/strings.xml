@@ -35,9 +35,12 @@
     <!-- Display -->
     <string name="sec_display">Display</string>
     <string name="resolution">Resolution</string>
-    <string name="res_720">720p</string>
+    <string name="res_auto">Auto (Match screen)</string>
+    <string name="res_720">720p (2x MSAA)</string>
     <string name="res_1080">1080p</string>
-    <string name="info_resolution">720p includes the game\'s 2x anti-aliasing; 1080p has none, as in the game. A change prepares the backdrop anew when you return to it (a short pause).</string>
+    <string name="res_1440">1440p</string>
+    <string name="res_2160">4K (2160p)</string>
+    <string name="info_resolution">720p (default) includes the game\'s 2x anti-aliasing and uses the least battery. Auto matches your screen width up to 1440p. 1080p, 1440p and 4K render sharper without MSAA at higher GPU and battery cost. A change prepares the backdrop anew when you return to it.</string>
     <string name="glitch">Glitch effect</string>
     <string name="info_glitch">The backdrop\'s random distortion passes.</string>
     <string name="start_effect">Start effect</string>

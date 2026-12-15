@@ -1,0 +1,50 @@
+// Step 1 of the single-pass Vulkan 1.3 compute exposure ladder:
+// bilinear downsample from BufA into BufB (packed RGBA8).
+// Compiled into src/expo_compute_spv.h via: python3 tools/build_expo_compute.py
+#version 450
+
+struct ExpoStep {
+    uvec4 dims;    // dst_w, dst_h, src_w, src_h
+    uvec4 texdims; // src_tex_w, src_tex_h, 0, 0
+    vec4 uv;       // u0, v0, du, dv
+};
+
+layout(std140, set = 0, binding = 0) uniform ExpoParams {
+    uvec4 meta;    // num_steps, read_w, read_h, 0
+    ExpoStep steps[16];
+} P;
+
+uint rop_round_u8(vec4 v) {
+    v = vec4(v.x == v.x ? v.x : 0.0, v.y == v.y ? v.y : 0.0, v.z == v.z ? v.z : 0.0, v.w == v.w ? v.w : 0.0);
+    v = uintBitsToFloat(floatBitsToUint(v) & 0xFFFFF000u);
+    uvec4 q = uvec4(clamp(floor(v * 255.0 + 0.5), 0.0, 255.0));
+    return q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
+}
+
+vec4 unpack_u8(uint p) {
+    return vec4(float(p & 0xFFu), float((p >> 8u) & 0xFFu),
+                float((p >> 16u) & 0xFFu), float((p >> 24u) & 0xFFu)) * (1.0 / 255.0);
+}
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, set = 0, binding = 2) readonly buffer BufA { uint data[]; } buf_a;
+layout(std430, set = 0, binding = 3) writeonly buffer BufB { uint data[]; } buf_b;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    ExpoStep s = P.steps[1];
+    if (gid.x >= s.dims.x || gid.y >= s.dims.y) return;
+    float u = s.uv.x + (float(gid.x) + 0.5) / float(s.dims.x) * s.uv.z;
+    float v = s.uv.y + (float(gid.y) + 0.5) / float(s.dims.y) * s.uv.w;
+    float fx = u * float(s.texdims.x) - 0.5;
+    float fy = v * float(s.texdims.y) - 0.5;
+    int ix0 = int(floor(fx)), iy0 = int(floor(fy));
+    float tx = fx - float(ix0), ty = fy - float(iy0);
+    int cx0 = clamp(ix0, 0, int(s.dims.z) - 1), cx1 = clamp(ix0 + 1, 0, int(s.dims.z) - 1);
+    int cy0 = clamp(iy0, 0, int(s.dims.w) - 1), cy1 = clamp(iy0 + 1, 0, int(s.dims.w) - 1);
+    vec4 c00 = unpack_u8(buf_a.data[cy0 * int(s.dims.z) + cx0]);
+    vec4 c10 = unpack_u8(buf_a.data[cy0 * int(s.dims.z) + cx1]);
+    vec4 c01 = unpack_u8(buf_a.data[cy1 * int(s.dims.z) + cx0]);
+    vec4 c11 = unpack_u8(buf_a.data[cy1 * int(s.dims.z) + cx1]);
+    buf_b.data[gid.y * s.dims.x + gid.x] = rop_round_u8(mix(mix(c00, c10, tx), mix(c01, c11, tx), ty));
+}
