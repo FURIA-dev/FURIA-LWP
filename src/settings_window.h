@@ -17,7 +17,7 @@
 
 // What the window edits (settings.ini's keys of the same names).
 struct SettingsView {
-    int res = 0;                 // [display] resolution (0 = Auto, or 720, 1080, 1440, 2160, 2880)
+    int res = 720;               // [display] resolution (720 default, 0 = Auto, 1080, 1440, 2160, 2880)
     bool glitch = true;          // [display] glitch
     FuryEffects fx;              // [effects]; fx.colours: [colours]
     float pc_response = 2.0f;    // [music] pc_response

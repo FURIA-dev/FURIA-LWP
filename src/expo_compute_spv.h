@@ -1,7 +1,9 @@
 // Precompiled Vulkan 1.3 SPIR-V compute shaders for the single-pass exposure ladder.
 // Replaces 9-10 sequential tiny render passes + barriers + readback copy with 3 compute
-// dispatches writing directly into Player::read_buf_. Compiled with:
-//   glslc -Os --target-env=vulkan1.3 -mfmt=c <shader>.comp
+// dispatches writing directly into Player::read_buf_.
+// Sources: src/shaders/expo_{step0,step1,tail}.comp
+// Regenerate: python3 tools/build_expo_compute.py
+//   (glslc -Os --target-env=vulkan1.3 -mfmt=c src/shaders/<shader>.comp)
 #pragma once
 #include <cstdint>
 
@@ -1312,3 +1314,4 @@ static const uint32_t kExpoTailSpv[] = {0x07230203,0x00010600,0x000d000b,0x00000
 0x00000311,0x00000723,0x000000bb,0x000200f9,
 0x000002b4,0x000200f8,0x000002b6,0x000100fd,
 0x00010038};
+

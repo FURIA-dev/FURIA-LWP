@@ -5,7 +5,7 @@ the particle ships, camera shots, morphs, glitches and music reaction of
 `BackgroundAnimFury`, drawn natively with Vulkan (Windows/Android) and Metal (macOS) to match the game 1:1.
 
 Windows 10/11 (Vulkan), macOS 10.14+ Intel / 11.0+ Apple Silicon (native Metal), or Android (Vulkan). Not the game, not a port of it, not
-an emulator. Model packs are available separately; see setup below.
+an emulator, and no game files are included.
 
 > **Work in progress.** It is not fully optimised
 > yet, but it's in a good state.
@@ -13,18 +13,21 @@ an emulator. Model packs are available separately; see setup below.
 ## Quick start
 
 1. Download the latest release and unpack it anywhere.
-2. Run the platform installer to download the ready-to-use models from
-   [Internet Archive](https://archive.org/details/futuristicshipmodels).
-   Existing model files are preserved. If the download is unavailable, use
-   the examples or [add models manually](docs/SETUP.md#manual-model-installation).
-3. On Windows, start `furia-lwp.exe` and right-click its tray icon for Settings.
-   On macOS, open **FURIA-LWP** and use its menu bar icon.
-4. To use your own models, convert an `.fbx`, `.obj`, `.stl` or `.pmx`
-   with `convert_model.py` (Python 3 + numpy).
+2. For the game's own ships, drop `data00.psarc` from your copy of WipEout
+   HD Fury (or the whole game folder) onto `extract_game_models.exe`.
+   Tested with game version 2.51.
+   - It also accepts `data02.psarc` and `data03.psarc` and turns WipEout
+     HD's 13 original ships into point clouds. The game never had any for
+     them, so they have probably never been seen like this before.
+3. On Windows, start `furia-lwp.exe` (it sits in the tray: right-click it for
+   Settings), or install `FURIA-LWP.scr` for screensaver mode. On macOS, open
+   **FURIA-LWP** and use its menu bar icon (or install `FURIA-LWP.saver`).
+4. Your own models work too, with or without the game: drop an `.fbx`,
+   `.obj`, `.stl` or `.pmx` onto `convert_model.bat` (or run
+   `convert_model.py`, Python 3 + numpy).
 
-See [installation, model downloads and screensavers](docs/SETUP.md) for the
-platform commands and offline setup. Extracting models from your own game
-with `extract_game_models.exe` remains supported (tested with version 2.51).
+See [installation and screensavers](docs/SETUP.md) for platform install
+commands and screensaver setup.
 
 Everything else (what each option does, the HD ships, the converter's
 switches and pitfalls, known issues) is in the
@@ -42,11 +45,10 @@ The same backdrop as a standard Android live wallpaper.
 - **Tested on:** Nubia Z50S Pro, Samsung Galaxy Z Fold6.
 
 1. Install `furia-lwp.apk` from the latest release and open **FURIA-LWP**.
-2. Pick a folder for your models when asked. An empty folder is seeded with
-   the models included in the APK, or an `Examples` folder when the archive
-   pack is unavailable. Existing populated folders are preserved.
-3. You can also [add model folders manually](docs/SETUP.md#manual-model-installation)
-   or extract ships from your game and copy the `Fury` and `HD` folders into the folder you picked.
+2. Pick a folder for your models when asked. If it holds none, an
+   `Examples` folder with a few test models is created there.
+3. For the game's ships, extract them on a PC (step 2 above) and copy the
+   `Fury` and `HD` folders from `models/` into the folder you picked.
    Converted models of your own go there the same way.
 4. Tap **Set as wallpaper**. Every option of the Windows version is in the
    same screen, which the wallpaper preview's settings button also opens.
@@ -94,10 +96,7 @@ ANDROID_HOME=<sdk> ANDROID_NDK_ROOT=<ndk> JDK_BIN=<jdk>/bin bash android/build-a
 
 - An Android SDK with `platforms;android-36` and a build-tools version,
   an NDK (its own clang is used), a JDK.
-- Builds download the verified Internet Archive pack and include it as model
-  assets, ready for first launch. Set `FURIA_SKIP_MODELS=1` to build with only
-  the tracked [examples](examples/README.md). Download failure also falls back
-  to those examples. The installed app keeps its existing offline behavior.
+- The example models it packs are in [`examples/`](examples/README.md).
 - This layout was tested with a stand-in assembled from our own
   toolchain, not yet with a stock NDK: an issue is welcome if it fails.
 

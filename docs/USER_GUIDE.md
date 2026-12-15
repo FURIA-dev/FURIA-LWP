@@ -5,8 +5,8 @@ the particle ships, camera shots, morphs, glitches and music reaction of
 `BackgroundAnimFury`, drawn natively with Vulkan (Windows/Android) or Metal (macOS) to match the game 1:1.
 
 Windows 10/11 with Vulkan, or macOS with Metal. Also an Android live wallpaper
-([below](#android)). See [setup](SETUP.md) for model downloads, offline installation,
-and the Windows and macOS screensavers.
+([below](#android)). See [setup](SETUP.md) for installation and the Windows
+and macOS screensavers.
 
 > **Work in progress.** It matches the game, but it is not fully optimised
 > yet: expect roughly 400 MB of RAM and 200 MB of VRAM. As of 1.0.5 more
@@ -16,15 +16,12 @@ and the Windows and macOS screensavers.
 ## What this is not
 
 - Not the game, a port of it, or an emulator. Nothing here plays WipEout.
-- The code repository contains example models. The platform installers can
-  download additional point clouds from Internet Archive; you can also extract
-  ships from your own copy (below).
+- Not a source of game files. The ship models are not included: you extract
+  them from your own copy (below).
 
 ## What you need to bring
 
-The installers can fetch ready-to-use models; see [setup](SETUP.md).
-
-For your own models: convert them (below) and tick
+Nothing, if you only want your own models: convert them (below) and tick
 them in Settings. On a first start without models the settings window
 opens and says so.
 

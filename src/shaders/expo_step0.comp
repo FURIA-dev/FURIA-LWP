@@ -1,0 +1,36 @@
+// Step 0 of the single-pass Vulkan 1.3 compute exposure ladder:
+// hardware bilinear downsample of the exposure input texture into BufA
+// (packed RGBA8 matching RSX ROP truncation + round-to-nearest).
+// Compiled into src/expo_compute_spv.h via: python3 tools/build_expo_compute.py
+#version 450
+
+struct ExpoStep {
+    uvec4 dims;    // dst_w, dst_h, src_w, src_h
+    uvec4 texdims; // src_tex_w, src_tex_h, 0, 0
+    vec4 uv;       // u0, v0, du, dv
+};
+
+layout(std140, set = 0, binding = 0) uniform ExpoParams {
+    uvec4 meta;    // num_steps, read_w, read_h, 0
+    ExpoStep steps[16];
+} P;
+
+uint rop_round_u8(vec4 v) {
+    v = vec4(v.x == v.x ? v.x : 0.0, v.y == v.y ? v.y : 0.0, v.z == v.z ? v.z : 0.0, v.w == v.w ? v.w : 0.0);
+    v = uintBitsToFloat(floatBitsToUint(v) & 0xFFFFF000u);
+    uvec4 q = uvec4(clamp(floor(v * 255.0 + 0.5), 0.0, 255.0));
+    return q.r | (q.g << 8u) | (q.b << 16u) | (q.a << 24u);
+}
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 1) uniform sampler2D in_tex;
+layout(std430, set = 0, binding = 2) writeonly buffer BufA { uint data[]; } buf_a;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    ExpoStep s = P.steps[0];
+    if (gid.x >= s.dims.x || gid.y >= s.dims.y) return;
+    float u = s.uv.x + (float(gid.x) + 0.5) / float(s.dims.x) * s.uv.z;
+    float v = s.uv.y + (float(gid.y) + 0.5) / float(s.dims.y) * s.uv.w;
+    buf_a.data[gid.y * s.dims.x + gid.x] = rop_round_u8(textureLod(in_tex, vec2(u, v), 0.0));
+}

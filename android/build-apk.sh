@@ -26,8 +26,8 @@
 # (debug sections stripped, stored, 16 KB aligned), assets/data/ = data/ (records,
 # .spv, fury.env, fury_menu_eq.bin; deflated), assets/examples/ = the three example
 # models of examples/ (3dbenchy, spot, suzanne; the build fails without them).
-# Archive models are fetched at build time unless FURIA_SKIP_MODELS=1. The APK
-# seeds these locally; custom models still come from the chosen folder.
+# No other model and no game file: the user's models come from the folder they pick
+# (android/README.md).
 #
 # Overrides: ANDROID_API_LEVEL (minSdkVersion and the NDK API level, default 24),
 # JDK_BIN, FURIA_LLVM_ROOT, FURIA_NDK_ROOT, ANDROID_BUILD_TOOLS.
@@ -189,21 +189,8 @@ for n in 3dbenchy spot suzanne; do
     [[ -f $f ]] || die "missing $f (the example models, tracked in examples/)"
     assets+=("assets/examples/$n.points2=$f")
 done
-# Download once while building; the APK needs no Internet permission. Failure
-# leaves the examples/manual-folder workflow available. Never track these files.
-MODEL_PACK=$(mktemp -d "$OUT/model-pack.XXXXXX")
-trap 'rm -rf "$MODEL_PACK"' EXIT
-if [[ ${FURIA_SKIP_MODELS:-0} != 1 ]] && python "$ROOT/tools/fetch_models.py" "$MODEL_PACK"; then
-    while IFS= read -r f; do
-        assets+=("assets/models/${f#"$MODEL_PACK/"}=$f")
-    done < <(find "$MODEL_PACK" -type f -name '*.points2')
-else
-    echo "Archive models omitted: packaging examples only" >&2
-fi
 python "$ROOT/android/apk_add.py" "$OUT/unaligned.apk" --stored "lib/arm64-v8a/libfurialwp.so=$APK_LIB" \
     --deflated "classes.dex=$OUT/dex/classes.dex" "${assets[@]}"
-rm -rf "$MODEL_PACK"
-trap - EXIT
 
 step "align (zipalign -P 16)"
 "$BT/zipalign.exe" -f -P 16 4 "$OUT/unaligned.apk" "$OUT/aligned.apk"
@@ -242,7 +229,7 @@ step "manifest as packaged"
 "$BT/aapt2.exe" dump badging "$APK" | grep -iE "^package|sdkVersion|uses-feature|uses-permission|application-label|launchable|native-code" || true
 echo "permissions (exactly RECORD_AUDIO and MODIFY_AUDIO_SETTINGS expected):"
 "$BT/aapt2.exe" dump permissions "$APK"
-echo "models in the APK (examples plus the verified archive when available):"
+echo "models in the APK (the three examples expected, nothing else):"
 python -c "import sys,zipfile; [print(' ', i.filename, i.file_size) for i in zipfile.ZipFile(sys.argv[1]).infolist() if i.filename.lower().endswith('.points2') or i.filename.startswith('assets/examples/')]" "$APK"
 
 step "done"

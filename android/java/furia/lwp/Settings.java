@@ -153,8 +153,7 @@ final class Settings {
             else if ("4k".equals(rl)) res = 2160;
             else {
                 int n = leadingInt(rl, 720);
-                if (n <= 0) res = 0;
-                else if (n <= 720) res = 720;
+                if (n <= 720) res = 720;
                 else if (n <= 1080) res = 1080;
                 else if (n <= 1440) res = 1440;
                 else res = 2160;

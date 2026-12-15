@@ -172,7 +172,6 @@ final class ModelFolder {
 
     /** assets/examples/ into <files>/examples/Examples/, again when the APK changed. */
     private static void extractExamples(Context c) {
-        try { extractAssets(c, "models", examples(c)); } catch (IOException e) { /* examples below */ }
         File dir = new File(examples(c), EXAMPLES_FOLDER), stamp = new File(examples(c), ".stamp");
         String want = "0";
         try {
@@ -193,62 +192,6 @@ final class ModelFolder {
             if (!tmp.renameTo(f)) { tmp.delete(); return; }
         }
         writeText(stamp, want);
-    }
-
-    // Verified model assets are supplied by build-apk.sh, never a runtime network request.
-    private static void extractAssets(Context c, String asset, File destination) throws IOException {
-        String[] children = c.getAssets().list(asset);
-        if (children == null) return;
-        for (String name : children) {
-            File target = new File(destination, name);
-            if (name.endsWith(".points2")) {
-                if (target.exists()) continue;
-                destination.mkdirs();
-                File temporary = File.createTempFile(".furia-", ".part", destination);
-                try {
-                    try (InputStream in = c.getAssets().open(asset + "/" + name); OutputStream out = new FileOutputStream(temporary)) {
-                        copy(in, out);
-                    }
-                    if (!temporary.renameTo(target)) throw new IOException("Cannot install bundled model");
-                } finally { temporary.delete(); }
-            } else extractAssets(c, asset + "/" + name, target);
-        }
-    }
-
-    private static void seedAssets(Context c, Uri tree, Uri parent, String asset) throws IOException {
-        String[] children = c.getAssets().list(asset);
-        if (children == null) return;
-        ContentResolver cr = c.getContentResolver();
-        for (String name : children) {
-            boolean model = name.endsWith(".points2");
-            // Preserve every pre-existing provider document, including empty directories.
-            Uri existing = null;
-            boolean found = false;
-            String id = DocumentsContract.getDocumentId(parent);
-            try (Cursor q = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id), COLS, null, null, null)) {
-                if (q == null) throw new IOException("Cannot list model folder");
-                while (q.moveToNext()) if (name.equals(q.getString(1))) {
-                    found = true;
-                    if (model || !Document.MIME_TYPE_DIR.equals(q.getString(2))) break;
-                    existing = DocumentsContract.buildDocumentUriUsingTree(tree, q.getString(0));
-                    break;
-                }
-                // Existing file: never open it for writing.
-                if (found && (model || existing == null)) continue;
-            }
-            Uri child = existing != null ? existing : DocumentsContract.createDocument(cr, parent,
-                    model ? "application/octet-stream" : Document.MIME_TYPE_DIR, name);
-            if (child == null) throw new IOException("Cannot create model document");
-            if (model) {
-                try (InputStream in = c.getAssets().open(asset + "/" + name); OutputStream out = cr.openOutputStream(child)) {
-                    if (out == null) throw new IOException("Cannot write model document");
-                    copy(in, out);
-                } catch (IOException e) {
-                    DocumentsContract.deleteDocument(cr, child);
-                    throw e;
-                }
-            } else seedAssets(c, tree, child, asset + "/" + name);
-        }
     }
 
     // ---- syncs ----------------------------------------------------------------------
@@ -396,11 +339,6 @@ final class ModelFolder {
         ContentResolver cr = c.getContentResolver();
         try {
             String rootId = DocumentsContract.getTreeDocumentId(u);
-            String[] bundled = c.getAssets().list("models");
-            if (bundled != null && bundled.length > 0) {
-                seedAssets(c, u, DocumentsContract.buildDocumentUriUsingTree(u, rootId), "models");
-                return 0;
-            }
             String dirId = null;
             try (Cursor q = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(u, rootId), COLS, null, null, null)) {
                 while (q != null && q.moveToNext())

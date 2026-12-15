@@ -106,8 +106,7 @@ bool android_settings_load(const std::string& path, AndroidSettings& s)
         else if (rl == "4k") s.res = 2160;
         else {
             const int n = atoi(rl.c_str());
-            if (n <= 0) s.res = 0;
-            else if (n <= 720) s.res = 720;
+            if (n <= 720) s.res = 720;
             else if (n <= 1080) s.res = 1080;
             else if (n <= 1440) s.res = 1440;
             else s.res = 2160;

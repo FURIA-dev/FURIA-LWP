@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate picker artwork locally; downloaded models and rendered images stay untracked.
+# Generate picker artwork locally; local models and rendered images stay untracked.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 [[ $# == 2 ]] || { echo "usage: bash macos/make-thumbnails.sh <furia-lwp binary> <resources>" >&2; exit 1; }

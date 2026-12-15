@@ -205,9 +205,9 @@ bool checked(HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
 int selected_res()
 {
     const LRESULT idx = SendMessageW(g_w.res_combo, CB_GETCURSEL, 0, 0);
-    if (idx == CB_ERR) return 0;
+    if (idx == CB_ERR) return 720;
     const LRESULT data = SendMessageW(g_w.res_combo, CB_GETITEMDATA, (WPARAM)idx, 0);
-    return data == CB_ERR ? 0 : (int)data;
+    return data == CB_ERR ? 720 : (int)data;
 }
 
 bool select_res(int target)
@@ -708,7 +708,7 @@ void create_controls()
 void show_view(const SettingsView& v)
 {
     Window& w = g_w;
-    select_res(w.host.has_1080 ? v.res : (v.res == 720 ? 720 : 0));
+    select_res(w.host.has_1080 ? v.res : 720);
     set_check(w.glitch, v.glitch);
     for (int i = 0; i < kNumFx; i++) {
         const int k = key_index(kFx[i].key);

@@ -154,6 +154,7 @@ if [[ -d $ROOT/examples ]]; then
 fi
 
 SAVER=$OUT/FURIA-LWP.saver
+rm -rf "$SAVER"
 mkdir -p "$SAVER/Contents/MacOS" "$SAVER/Contents/Resources"
 cp "$FINAL_SAVER" "$SAVER/Contents/MacOS/FURIA-LWP"
 sed "s|<string>10.14</string>|<string>$MIN_PLIST_VER</string>|" "$ROOT/macos/ScreenSaver-Info.plist" > "$SAVER/Contents/Info.plist"

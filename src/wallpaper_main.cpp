@@ -83,7 +83,7 @@
 
 struct Settings {
     int fps = 60;
-    int res = 0;             // 0 = Auto (match monitor), or 720, 1080, 1440, 2160, 2880
+    int res = 720;           // 720 (default), 0 = Auto (match monitor), 1080, 1440, 2160, 2880
     bool glitch = true;      // draw the sub-effect (FuryScene::show_fx); the game's: on (the user, 11-27)
     // [effects]: the effect toggles (fury_scene.h FuryEffects; all on, the
     // game's, by default). The settings window changes them live; a change
@@ -253,11 +253,11 @@ static int parse_win_res(const wchar_t* raw)
     while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n')) b--;
     s = s.substr(a, b - a);
     for (wchar_t& c : s) if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
-    if (s.empty() || s == L"auto" || s == L"native" || s == L"0") return 0;
+    if (s.empty()) return 720;
+    if (s == L"auto" || s == L"native" || s == L"0") return 0;
     if (s == L"4k") return 2160;
     if (s == L"5k") return 2880;
     const int v = _wtoi(s.c_str());
-    if (v <= 0) return 0;
     if (v <= 720) return 720;
     if (v <= 1080) return 1080;
     if (v <= 1440) return 1440;
@@ -274,7 +274,7 @@ static Settings load_settings()
     s.fps = 60;
     {
         wchar_t rb[32] = {};
-        GetPrivateProfileStringW(L"display", L"resolution", L"auto", rb, 32, p.c_str());
+        GetPrivateProfileStringW(L"display", L"resolution", L"720", rb, 32, p.c_str());
         s.res = parse_win_res(rb);
     }
     s.glitch = GetPrivateProfileIntW(L"display", L"glitch", 1, p.c_str()) != 0;
@@ -628,7 +628,7 @@ static bool g_has_fx = false;     // the record playing is a spliced one (FurySc
 static FuryEnv g_env_colours;     // the envsettings' Particle Colour and Ramp Colour (the window's swatches)
 static bool g_has_env_colours = false;
 static bool g_has_1080 = false;   // a 1080p record was found (and has not failed to prepare)
-static int g_res = 1080;          // the height playing
+static int g_res = 720;           // the height playing
 static uint32_t g_mon_w = 1920, g_mon_h = 1080;   // primary monitor physical pixels
 static bool g_discrete_gpu = true;                // discrete GPU allows Auto up to 5K; iGPU caps Auto at 1440p
 
