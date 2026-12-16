@@ -172,17 +172,18 @@ public:
     void skip_draws(const std::vector<uint32_t>& draws) { skip_ = draws; }
     // Before prepare(), the live path only: runs of draws first..last whose
     // consecutive draws may share one render pass (FuryScene: the strip runs).
-    // A draw of a run joins the pass the draw before it left open when only
-    // state lies between them (targets, pipeline, constants, textures,
-    // viewport, scissor, stencil reference, blend constants, depth bias,
-    // sample grid, a mark that starts or ends no segment), it goes to the
-    // same command buffer with the same attachments, depth, sample grid and
-    // render area, its attachments and textures need no conversion, and no
-    // texture it samples is an image of the pass; anything else ends the pass
-    // first (EndRendering and the barrier every pass ends with). The same
-    // draws, state and order: only the pass boundaries between them go.
-    // merge_note(): after prepare, what merged, and where outside the runs
-    // the rule holds too (not merged).
+    // Before prepare(), the live path: consecutive draws join the pass the draw
+    // before left open when only state lies between them (targets, pipeline,
+    // constants, textures, viewport, scissor, stencil reference, blend
+    // constants, depth bias, sample grid, a mark that starts or ends no
+    // segment), it goes to the same command buffer with the same attachments,
+    // depth, sample grid and render area, its attachments and textures need no
+    // conversion, and no texture it samples is an image of the pass; anything
+    // else ends the pass first (EndRendering and the barrier every pass ends
+    // with). The same draws, state and order: only the pass boundaries between
+    // them go (default on; merge_passes(false) restores one pass per draw).
+    // merge_runs() is kept for compatibility; merge_note() reports what merged.
+    void merge_passes(bool on) { merge_passes_ = on; }
     void merge_runs(const std::vector<Segment>& runs) { merge_ = runs; }
     const std::string& merge_note() const { return merge_note_; }
     // Before prepare(), the live path: a draw whose depth test cannot fail (the
@@ -374,6 +375,7 @@ private:
     VkCommandBuffer tail_cmd_ = VK_NULL_HANDLE;       // with segments: the draws after them
     std::vector<Segment> segs_;
     std::vector<uint32_t> skip_;                      // skip_draws()
+    bool merge_passes_ = true;                        // merge_passes()
     std::vector<Segment> merge_;                      // merge_runs()
     std::string merge_note_;
     bool drop_depth_ = true;

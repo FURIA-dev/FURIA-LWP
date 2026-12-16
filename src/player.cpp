@@ -2206,9 +2206,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         cmd_ = next;
     };
     size_t seg_at = 0;   // the next segment to start
-    // merge_runs() (live): open_, the pass a draw of a run left open (cb null:
-    // none); prev_, the last plain draw's pass while only state followed it
-    // (the rule's count outside the runs, nothing merged there).
+    // merge_passes() (live): open_, the pass a draw left open (cb null: none);
+    // prev_, the last plain draw's pass while only state followed it.
     struct PassKey { VkCommandBuffer cb = VK_NULL_HANDLE; uint32_t targets[4]{}, ntargets = 0, depth = 0, msi = 0, rw = 0, rh = 0;
                      bool with_depth = false; uint32_t first = 0, last = 0; };
     PassKey open_, prev_;
@@ -2240,11 +2239,6 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         if (it == depth_one.end() || !it->second) return false;
         if (r.rs[RS_STENCIL] || (r.rs[RS_DEPTH_TEST] && r.rs[RS_DEPTH_WRITE])) return false;
         return !r.rs[RS_DEPTH_TEST] || r.rs[RS_DEPTH_FUNC] == 0x0203u || r.rs[RS_DEPTH_FUNC] == 0x0207u;
-    };
-    auto in_runs = [&](uint32_t d) {
-        if (!live) return false;
-        for (const Segment& s : merge_) if (d >= s.first && d <= s.last) return true;
-        return false;
     };
     // twin_clear() (live): at a clear of colour target T (no twin yet), the
     // stream from `from` on, with the state st as it stands: T's next use is a
@@ -2405,8 +2399,8 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
         const uint8_t* p = &rec_[o + 8];
         const uint32_t* w = (const uint32_t*)p;
         o += 8 + bytes;
-        // merge_runs: between two draws of one pass only state; anything else
-        // ends the open pass (and the would-join stretch) first.
+        // Generalised pass merging: between two draws of one pass only state;
+        // anything else ends the open pass (and the would-join stretch) first.
         if (live && op != REC_DRAW) {
             const bool boundary = op == REC_MARK && ((seg_at < segs_.size() && w[0] == segs_[seg_at].first) ||
                                                      (!segs_.empty() && w[0] == segs_.back().last + 1));
@@ -2634,9 +2628,9 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
 #endif
             break;
         case REC_DRAW: {
-            // merge_runs: join the open pass where the rule holds, else end it
-            // before anything of this draw is recorded (its conversions too).
-            if (open_.cb && !(in_runs(draw) && joins(open_, draw))) close_pass();
+            // Generalised pass merging: join the open pass whenever the exact
+            // rule holds, else end it before anything of this draw is recorded.
+            if (open_.cb && !(merge_passes_ && joins(open_, draw))) close_pass();
             if (live && !open_.cb) {   // outside the runs: where the rule would join (counted only)
                 if (prev_.cb && joins(prev_, draw)) {
                     if (!would_first) would_first = prev_.last;
@@ -2923,7 +2917,7 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
                         err = "draw " + std::to_string(draw) + ": the merge rule's prediction does not hold";
                         return false;
                     }
-                    const bool keep = in_runs(draw);   // a run's draw leaves its pass open
+                    const bool keep = live && merge_passes_;   // keep open so any compatible next draw coalesces
                     record(cmd_, st.blend, !join, !keep);
                     if (keep) {
                         if (!join) open_ = key;
@@ -2950,10 +2944,11 @@ bool Player::build(uint32_t last_draw, bool live, const std::string& dump_inputs
     note_would();
     if (live && !segs_.empty() && cmd_ != tail_cmd_ && cmd_ != frame_cmd_ && cmd_ != post_cmd_ && cmd_ != blend_post_cmd_)
         seg_end(tail_cmd_);
-    if (live && !merge_.empty()) {
+    if (live && (merge_passes_ || !merge_.empty())) {
         merge_note_ = "merged " + std::to_string(merged_saved) + " pass boundaries in " + std::to_string(merged_runs) + " passes (draws " +
-                      (merged_list.empty() ? std::string("none") : merged_list) + "); the rule holds outside the runs at draws " +
-                      (would_list.empty() ? std::string("none") : would_list) + " (" + std::to_string(would_n) + " boundaries, not merged)";
+                      (merged_list.empty() ? std::string("none") : merged_list) + ")";
+        if (would_n)
+            merge_note_ += "; the rule also holds at draws " + would_list + " (" + std::to_string(would_n) + " boundaries, not merged)";
         fprintf(stderr, "player: %s\n", merge_note_.c_str());
     }
     if (live) {
