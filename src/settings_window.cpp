@@ -44,6 +44,13 @@ static std::wstring run_command()
 {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    // The screensaver's Configure dialog shares wallpaper settings. Open at
+    // Login must launch the adjacent wallpaper executable, not .scr Configure.
+    std::wstring path = exe;
+    if (path.size() >= 4 && !_wcsicmp(path.c_str() + path.size() - 4, L".scr")) {
+        path = path.substr(0, path.find_last_of(L"\\/") + 1) + L"furia-lwp.exe";
+        return L"\"" + path + L"\"";
+    }
     return std::wstring(L"\"") + exe + L"\"";
 }
 

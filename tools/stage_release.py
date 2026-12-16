@@ -11,6 +11,7 @@ if os.path.exists(st):
 os.makedirs(os.path.join(st, "docs"))
 for src, dst in [
     ("build/furia-lwp.exe", "furia-lwp.exe"),
+    ("build/furia-lwp.exe", "FURIA-LWP.scr"),
     ("build/extract_game_models.exe", "extract_game_models.exe"),
     ("extract_game_models.bat", "extract_game_models.bat"),
     ("extract_game_models.py", "extract_game_models.py"),
